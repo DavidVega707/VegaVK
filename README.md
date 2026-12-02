@@ -13,7 +13,8 @@ Download the ready-to-use driver ZIPs from the **[Releases](../../releases)** pa
 
 | Package | Branch / Tag | Status | Highlights |
 | :--- | :--- | :--- | :--- |
-| **`VegaVK-G720-mt6899-v1.1.0.1-frontier.zip`** | `v1.1.0-frontier` | **Latest / Recommended** | Full frontier feature set + `inheritedQueries` (`occlusion` + `pipelineStatistics`) + `depthBounds` + `>512` CSF indirect CS buffers |
+| **`VegaVK-G720-mt6899-v1.1.1-frontier.zip`** | `v1.1.1-frontier` | **New / Fast Frontier** | `v1.0.6.5` fast register-allocation baseline + `inheritedQueries`, `depthBounds`, `>512` CS buffers, `shaderFloat64`, `VK_EXT_shader_object`, `f32` atomics, `minLod`, 2-part BC2/BC3 ASTC |
+| **`VegaVK-G720-mt6899-v1.1.0.1-frontier.zip`** | `v1.1.0-frontier` | **Stable** | Full frontier feature set + `inheritedQueries` (`occlusion` + `pipelineStatistics`) + `depthBounds` + `>512` CSF indirect CS buffers |
 | **`VegaVK-G720-mt6899-v1.1.0-exp-sparse.zip`** | `v1.1.0-exp-sparse` | **Experimental** | Everything in `v1.1.0.1-frontier` + `sparseBinding`, `sparseResidencyBuffer`, `sparseResidencyImage2D` via `KBASE_IOCTL_MEM_ALIAS` |
 | **`VegaVK-G720-mt6899-v1.0.6.5.zip`** | `v1.0.6.5` | **High-Score / Record** | Benchmark-tuned `v1.0.6` build (highest web/FauxVkDB score among the `v1.0.x` series) |
 | **`VegaVK-G720-mt6899-v1.0.6.zip`** | `v1.0.6` | **Rock-Solid Stable** | Most stable daily-driver release for general emulation |
