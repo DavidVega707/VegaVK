@@ -9,6 +9,8 @@ Mesa 3D Graphics Library (PanVK, the Bifrost and Valhall compiler, libpan, NIR, 
 runtime and utilities)
    Copyright the Mesa authors, as listed in each source file
    Copyright 2026 JimVulkan (the kbase port and the Mali changes)
+   Copyright 2026 NeeKinG (pixel-king-group/mali-panvk: Switch/kbase coherency,
+      Valhall CSF L1 barrier elision, per-RT FP16 color export, MRT RA fix, Mesa backports)
    Copyright 2026 DavidVega707 (VegaVK fork: Mali-G720 mt6899 optimizations,
       VK_EXT_shader_object, shaderFloat64, f32 atomics, shaderResourceMinLod,
       depthBounds, inheritedQueries, sparseBinding/Residency on kbase, BC2/BC3 ASTC)

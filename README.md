@@ -13,7 +13,8 @@ Download the ready-to-use driver ZIPs from the **[Releases](../../releases)** pa
 
 | Package | Branch / Tag | Status | Highlights |
 | :--- | :--- | :--- | :--- |
-| **`VegaVK-G720-mt6899-v1.1.1-frontier.zip`** | `v1.1.1-frontier` | **New / Fast Frontier** | `v1.0.6.5` fast register-allocation baseline + `inheritedQueries`, `depthBounds`, `>512` CS buffers, `shaderFloat64`, `VK_EXT_shader_object`, `f32` atomics, `minLod`, 2-part BC2/BC3 ASTC |
+| **`VegaVK-G720-mt6899-v1.2.0-frontier.zip`** | `v1.2.0-frontier` | **Latest / Recommended** | `v1.1.1-frontier` + NeeKinG CSF RO-L1 barrier elision (`Opt A/C`), per-RT FP16 color export (`Opt B`), `fpow→fmul`, UBO `CSE` vectorization, `QueueSignalReleaseImageANDROID` & MRT `BLEND` RA fixes |
+| **`VegaVK-G720-mt6899-v1.1.1-frontier.zip`** | `v1.1.1-frontier` | **Fast Frontier** | `v1.0.6.5` fast register-allocation baseline + `inheritedQueries`, `depthBounds`, `>512` CS buffers, `shaderFloat64`, `VK_EXT_shader_object`, `f32` atomics, `minLod`, 2-part BC2/BC3 ASTC |
 | **`VegaVK-G720-mt6899-v1.1.0.1-frontier.zip`** | `v1.1.0-frontier` | **Stable** | Full frontier feature set + `inheritedQueries` (`occlusion` + `pipelineStatistics`) + `depthBounds` + `>512` CSF indirect CS buffers |
 | **`VegaVK-G720-mt6899-v1.1.0-exp-sparse.zip`** | `v1.1.0-exp-sparse` | **Experimental** | Everything in `v1.1.0.1-frontier` + `sparseBinding`, `sparseResidencyBuffer`, `sparseResidencyImage2D` via `KBASE_IOCTL_MEM_ALIAS` |
 | **`VegaVK-G720-mt6899-v1.0.6.5.zip`** | `v1.0.6.5` | **High-Score / Record** | Benchmark-tuned `v1.0.6` build (highest web/FauxVkDB score among the `v1.0.x` series) |
@@ -80,6 +81,7 @@ Verified directly on `/dev/mali0` (`mali_kbase` CSF 1.0):
 
 - **VegaVK Changes & Builds:** [DavidVega707](https://github.com/DavidVega707)
 - **Full Mesa/PanVK Source Fork:** [DavidVega707/mali-panvk](https://github.com/DavidVega707/mali-panvk)
+- **Switch / CSF / Valhall Optimizations (`Opt A/B/C`, `fpow`, UBO CSE, `kbase` sync/MRT fixes):** [NeeKinG (`pixel-king-group/mali-panvk`)](https://gitlab.com/pixel-king-group/mali-panvk)
 - **Original `mali_kbase` Port:** [JimVulkan/mali-panvk](https://github.com/JimVulkan/mali-panvk)
 - **Upstream Driver & Compiler:** Mesa 3D Graphics Library authors (PanVK / Panfrost / NIR)
 

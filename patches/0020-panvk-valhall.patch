@@ -1,0 +1,885 @@
+From b240dcedb7cf99d062a01336926d05a22764c0a6 Mon Sep 17 00:00:00 2001
+From: dcortez <davidvega7u7@local>
+Date: Tue, 1 Dec 2026 22:03:56 -0600
+Subject: [PATCH] panvk/valhall:
+
+---
+ src/panfrost/compiler/bifrost/bi_ra.c         |  8 +-
+ src/panfrost/compiler/bifrost/bifrost_nir.c   | 44 ++++++---
+ .../compiler/bifrost/bifrost_nir_algebraic.py | 22 +++++
+ src/panfrost/compiler/pan_nir.h               |  3 +-
+ src/panfrost/compiler/pan_nir_lower_image.c   | 31 +++++--
+ src/panfrost/genxml/cs_builder.h              | 14 +--
+ src/panfrost/lib/kmod/kbase_kmod.c            | 12 +++
+ src/panfrost/lib/pan_afbc.h                   | 37 +++++++-
+ src/panfrost/lib/pan_mod.c                    | 10 +-
+ src/panfrost/lib/tests/test-layout.cpp        | 50 +++++++---
+ src/panfrost/vulkan/csf/panvk_cmd_buffer.h    |  1 +
+ src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c | 76 ++++++++++++++-
+ .../vulkan/csf/panvk_vX_cmd_dispatch.c        |  2 +
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c   |  6 ++
+ src/panfrost/vulkan/csf/panvk_vX_cmd_event.c  |  2 +
+ .../vulkan/csf/panvk_vX_cmd_precomp.c         |  1 +
+ src/panfrost/vulkan/panvk_vX_cmd_meta.c       |  2 +
+ src/panfrost/vulkan/panvk_vX_device.c         |  7 +-
+ src/panfrost/vulkan/panvk_vX_shader.c         | 93 +++++++++++++------
+ 19 files changed, 338 insertions(+), 83 deletions(-)
+
+diff --git a/src/panfrost/compiler/bifrost/bi_ra.c b/src/panfrost/compiler/bifrost/bi_ra.c
+index 02b3abc..829c011 100644
+--- a/src/panfrost/compiler/bifrost/bi_ra.c
++++ b/src/panfrost/compiler/bifrost/bi_ra.c
+@@ -947,6 +947,7 @@ bi_coalesce_collects(bi_context *ctx, unsigned first_reg)
+ {
+    bi_instr **def = calloc(first_reg, sizeof(*def));
+    BITSET_WORD *skip = BITSET_CALLOC(first_reg);
++   BITSET_WORD *skip_dest = BITSET_CALLOC(first_reg);
+    bi_index *rename = calloc(first_reg, sizeof(*rename));
+    bool any = false;
+ 
+@@ -968,8 +969,10 @@ bi_coalesce_collects(bi_context *ctx, unsigned first_reg)
+ 
+       if (fixed && I->op != BI_OPCODE_COLLECT_I32) {
+          bi_foreach_ssa_src(I, s) {
+-            if (I->src[s].value < first_reg)
++            if (I->src[s].value < first_reg) {
+                BITSET_SET(skip, I->src[s].value);
++               BITSET_SET(skip_dest, I->src[s].value);
++            }
+          }
+       }
+    }
+@@ -977,7 +980,7 @@ bi_coalesce_collects(bi_context *ctx, unsigned first_reg)
+    bi_foreach_instr_global(ctx, I) {
+       if (I->op != BI_OPCODE_COLLECT_I32 || I->nr_srcs < 2 ||
+           I->dest[0].value >= first_reg || I->dest[0].memory ||
+-          BITSET_TEST(skip, I->dest[0].value))
++          BITSET_TEST(skip_dest, I->dest[0].value))
+          continue;
+ 
+       bi_foreach_src(I, i) {
+@@ -1017,6 +1020,7 @@ bi_coalesce_collects(bi_context *ctx, unsigned first_reg)
+    }
+ 
+    free(rename);
++   free(skip_dest);
+    free(skip);
+    free(def);
+    return any;
+diff --git a/src/panfrost/compiler/bifrost/bifrost_nir.c b/src/panfrost/compiler/bifrost/bifrost_nir.c
+index df824fb..a0dd1e7 100644
+--- a/src/panfrost/compiler/bifrost/bifrost_nir.c
++++ b/src/panfrost/compiler/bifrost/bifrost_nir.c
+@@ -1092,6 +1092,12 @@ bifrost_postprocess_nir(nir_shader *nir,
+    if (bi_use_kraid(nir, gpu_arch) && nir->info.stage == MESA_SHADER_FRAGMENT)
+       NIR_PASS(_, nir, pan_nir_opt_var_tex, gpu_arch);
+ 
++   /* CSE helps expose loads from the same resource. load_store_vectorize
++    * does not vectorize loads if they are not from the same resource
++    * (determined by the SSA value of the source).
++    */
++   NIR_PASS(_, nir, nir_opt_cse);
++
+    /* Why aren't we vectorizing nir_var_shader_temp?
+     * Basically, the current RA doesn't know rematerialization and is still
+     * learning spills, if we vectorize temp stores it might create long-lived
+@@ -1306,6 +1312,30 @@ lower_buf_image_access(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+ 
+    nir_def *res_handle = intr->src[0].ssa;
+    nir_def *buf_index = nir_channel(b, intr->src[1].ssa, 0);
++
++   /* On pre-Valhall, LEA_ATTR encodes the register format in the conversion
++    * descriptor; the LOAD_CVT and ST_CVT format fields are not encoded.
++    *
++    * Use F16 for 16-bit float operations, while 32-bit operations use
++    * auto32 to avoid clamping.  Due to SPIR-V limitations, the source type
++    * is not fully reliable: it reports uint32 even for write_imagei,
++    * causing a u32 -> s32 -> u32 roundtrip.
++    */
++   nir_alu_type cvt_type = 32; /* auto32 */
++   if (intr->intrinsic == nir_intrinsic_image_store &&
++       intr->src[3].ssa->bit_size == 16) {
++      ASSERTED nir_alu_type T = nir_intrinsic_src_type(intr);
++
++      assert(nir_alu_type_get_base_type(T) == nir_type_float);
++      cvt_type = nir_type_float16;
++   } else if (intr->intrinsic == nir_intrinsic_image_load &&
++              intr->def.bit_size == 16) {
++      ASSERTED nir_alu_type T = nir_intrinsic_dest_type(intr);
++
++      assert(nir_alu_type_get_base_type(T) == nir_type_float);
++      cvt_type = nir_type_float16;
++   }
++
+    nir_def *texel_addr, *icd;
+    if (*arch >= 9) {
+       texel_addr = nir_lea_buf_pan(b, res_handle, buf_index);
+@@ -1313,7 +1343,7 @@ lower_buf_image_access(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+    } else {
+       nir_def *attr = nir_lea_attr_pan(b, res_handle, buf_index,
+                                        nir_imm_int(b, 0),
+-                                       .src_type = 32,
++                                       .src_type = cvt_type,
+                                        .desc_set = BI_TABLE_ATTRIBUTE_1);
+       texel_addr = nir_channels(b, attr, BITFIELD_MASK(2));
+       icd = nir_channel(b, attr, 2);
+@@ -1336,17 +1366,9 @@ lower_buf_image_access(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+       break;
+    }
+    case nir_intrinsic_image_store: {
+-      /* Due to SPIR-V limitations, the source type is not fully reliable: it
+-       * reports uint32 even for write_imagei. This causes an incorrect
+-       * u32->s32->u32 roundtrip which incurs an unwanted clamping. Use auto32
+-       * instead, which will match per the OpenCL spec. Of course this does
+-       * not work for 16-bit stores, but those are not available in OpenCL.
+-       */
+-      ASSERTED nir_alu_type T = nir_intrinsic_src_type(intr);
+-      assert(nir_alu_type_get_type_size(T) == 32);
+-
+       nir_def *value = intr->src[3].ssa;
+-      nir_store_global_cvt_pan(b, value, texel_addr, icd, .src_type = 32);
++      nir_store_global_cvt_pan(b, value, texel_addr, icd,
++                               .src_type = cvt_type);
+       nir_instr_remove(&intr->instr);
+       break;
+    }
+diff --git a/src/panfrost/compiler/bifrost/bifrost_nir_algebraic.py b/src/panfrost/compiler/bifrost/bifrost_nir_algebraic.py
+index 4652930..6d2e4e5 100644
+--- a/src/panfrost/compiler/bifrost/bifrost_nir_algebraic.py
++++ b/src/panfrost/compiler/bifrost/bifrost_nir_algebraic.py
+@@ -205,6 +205,28 @@ algebraic_late += [
+      ('unpack_64_2x32_split_y', ('umul_2x32_64', a, b)), 'is_kraid'),
+ ]
+ 
++# Lowers small constant exponents fpows as a chain of fmuls, making it 
++# cheaper than the usual fpow lowering.  These rules come from
++# nir_opt_algebraic, but since Panfrost is using lower_fpow we are
++# enforcing them here.
++algebraic_late += [
++    (('~fpow', a, 5.0), ('fmul', ('fmul', ('fmul', a, a), ('fmul', a, a)), a)),
++    (('~fpow', a, 6.0), ('fmul', ('fmul', ('fmul', a, a), ('fmul', a, a)), ('fmul', a, a))),
++]
++
++# Returns fmul chain tuple for k-th power of 2.
++def expand_fpow(x, k):
++    if k == 0:
++        return x
++    inner = expand_fpow(x, k - 1)
++    return ('fmul', inner, inner)
++
++# Lowers fpows when the exponent is a power of 2 between 8 and 64.
++for k in range(3, 7):
++    algebraic_late += [
++        (('~fpow', a, float(1 << k)), expand_fpow('a', k))
++    ]
++
+ # We don't have hardware fpow so we need to lower it.  However, the way we
+ # implement 32-bit fexp makes it so we can do better than this for 32-bit
+ # so we leave that unlowered
+diff --git a/src/panfrost/compiler/pan_nir.h b/src/panfrost/compiler/pan_nir.h
+index 89e48b1..ae3e4cd 100644
+--- a/src/panfrost/compiler/pan_nir.h
++++ b/src/panfrost/compiler/pan_nir.h
+@@ -173,7 +173,8 @@ pan_nir_load_va_buf_size_el(nir_builder *b, nir_def *handle)
+ {
+    nir_def *size = pan_nir_load_va_desc(b, 1, 32, handle, 1 * 4);
+    nir_def *stride = pan_nir_load_va_desc(b, 1, 32, handle, 4 * 4);
+-   return nir_udiv(b, size, stride);
++   nir_def *zero = nir_imm_int(b, 0);
++   return nir_bcsel(b, nir_ieq(b, size, zero), zero, nir_udiv(b, size, stride));
+ }
+ 
+ static inline nir_def *
+diff --git a/src/panfrost/compiler/pan_nir_lower_image.c b/src/panfrost/compiler/pan_nir_lower_image.c
+index 33a0f1f..a54542a 100644
+--- a/src/panfrost/compiler/pan_nir_lower_image.c
++++ b/src/panfrost/compiler/pan_nir_lower_image.c
+@@ -189,16 +189,6 @@ lower_image_store(nir_builder *b, nir_intrinsic_instr *intr, unsigned arch)
+    enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
+    bool image_array = nir_intrinsic_image_array(intr);
+ 
+-   /* Due to SPIR-V limitations, the source type is not fully reliable: it
+-    * reports uint32 even for write_imagei.  This causes an incorrect
+-    * u32->s32->u32 roundtrip which incurs an unwanted clamping.  Use auto32
+-    * instead, which will match per the OpenCL spec.  Of course this does
+-    * not work for 16-bit stores, but those are not available in OpenCL.
+-    */
+-   ASSERTED nir_alu_type orig_type = nir_intrinsic_src_type(intr);
+-   assert(nir_alu_type_get_type_size(orig_type) == 32);
+-   nir_alu_type src_type = 32;
+-
+    nir_def *handle = intr->src[0].ssa;
+    nir_def *coords = intr->src[1].ssa;
+    nir_def *msaa_idx = intr->src[2].ssa;
+@@ -206,6 +196,27 @@ lower_image_store(nir_builder *b, nir_intrinsic_instr *intr, unsigned arch)
+ 
+    enum pipe_format format = nir_intrinsic_format(intr);
+ 
++   /* Select the register format from the store bit size.  16-bit float stores
++    * use F16, while 32-bit stores use auto32 to avoid clamping.  Due to SPIR-V
++    * limitations, the source type is not fully reliable: it reports uint32 even
++    * for write_imagei causing a u32->s32->u32 roundtrip.
++    */
++   ASSERTED nir_alu_type orig_type = nir_intrinsic_src_type(intr);
++   nir_alu_type src_type;
++
++   switch (data->bit_size) {
++   case 16:
++      assert(nir_alu_type_get_base_type(orig_type) == nir_type_float);
++      src_type = nir_type_float16;
++      break;
++   case 32:
++      src_type = 32; /* auto32 */
++      break;
++   default:
++      UNREACHABLE("unexpected image store data bit size");
++   }
++
++   /* LEA_TEX and ST_CVT must use the same register format. */
+    b->cursor = nir_before_instr(&intr->instr);
+ 
+    nir_def *packed = pack_image_coords(b, coords, msaa_idx, dim, image_array,
+diff --git a/src/panfrost/genxml/cs_builder.h b/src/panfrost/genxml/cs_builder.h
+index df29692..a6e754b 100644
+--- a/src/panfrost/genxml/cs_builder.h
++++ b/src/panfrost/genxml/cs_builder.h
+@@ -2691,11 +2691,9 @@ cs_function_end(struct cs_builder *b,
+ 
+    function->dump_size = BITSET_COUNT(function->dirty.regs) * sizeof(uint32_t);
+ 
+-   /* Make sure the current chunk is able to accommodate the block
+-    * instructions as well as the preamble and postamble.
+-    * Adding 4 instructions (2x wait_slot and the move for the address) as
+-    * the move might actually be translated to two MOVE32 instructions. */
+-   num_instrs += (num_ranges * 2) + 4;
++   /* (preamble + postamble) * (load_addr + wait + store_reg + wait) */
++   if (num_ranges)
++      num_instrs += 2 * (num_ranges + 3);
+ 
+    /* Align things on a cache-line in case the buffer contains more than one
+     * function (64 bytes = 8 instructions). */
+@@ -2704,8 +2702,8 @@ cs_function_end(struct cs_builder *b,
+    if (!cs_reserve_instrs(b, padded_num_instrs))
+       return;
+ 
+-   function->address =
+-      b->cur_chunk.buffer.gpu + (b->cur_chunk.pos * sizeof(uint64_t));
++   const uint32_t start_pos = b->cur_chunk.pos;
++   function->address = b->cur_chunk.buffer.gpu + start_pos * sizeof(uint64_t);
+ 
+    /* Preamble: backup modified registers */
+    if (num_ranges > 0) {
+@@ -2745,6 +2743,8 @@ cs_function_end(struct cs_builder *b,
+       cs_flush_loads(b);
+    }
+ 
++   assert(b->cur_chunk.pos - start_pos == num_instrs);
++
+    /* Fill the rest of the buffer with NOPs. */
+    for (; num_instrs < padded_num_instrs; num_instrs++)
+       cs_nop(b, CS_NOP_TYPE_NOP, 0);
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+index 2871ffa..e1ea97f 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -755,6 +755,18 @@ kbase_import_dmabuf_into_bo(struct pan_kmod_dev *dev, struct kbase_kmod_bo *bo,
+       if (!ret)
+          import_40 = true;
+    }
++   if (ret) {
++      memset(&req, 0, sizeof(req));
++      req.in.flags = 0xfull | BASE_MEM_SAME_VA | BASE_MEM_IMPORT_SHARED;
++      if (flags & PAN_KMOD_BO_FLAG_WB_MMAP)
++         req.in.flags |= BASE_MEM_CACHED_CPU;
++      if (kbase_dev->csf && (flags & PAN_KMOD_BO_FLAG_GPU_UNCACHED))
++         req.in.flags |= BASE_MEM_UNCACHED_GPU;
++      req.in.phandle = (uint64_t)(uintptr_t)&dmabuf;
++      req.in.type = BASE_MEM_IMPORT_TYPE_UMM;
++      ret = pan_kmod_ioctl(dev->fd, import_40 ? KBASE_IOCTL_MEM_IMPORT_40
++                                              : KBASE_IOCTL_MEM_IMPORT, &req);
++   }
+    if (ret)
+       return false;
+ 
+diff --git a/src/panfrost/lib/pan_afbc.h b/src/panfrost/lib/pan_afbc.h
+index 524ca19..cee7ee8 100644
+--- a/src/panfrost/lib/pan_afbc.h
++++ b/src/panfrost/lib/pan_afbc.h
+@@ -174,7 +174,7 @@ pan_afbc_superblock_size(uint64_t modifier)
+    }
+ }
+ 
+-/* Same as pan_afbc_superblock_size_el() but counted in block elements
++/* Same as pan_afbc_superblock_size() but counted in block elements
+  * instead of pixels. For anything non-YUV this is the same. */
+ static inline struct pan_image_block_size
+ pan_afbc_superblock_size_el(enum pipe_format format, uint64_t modifier)
+@@ -190,6 +190,41 @@ pan_afbc_superblock_size_el(enum pipe_format format, uint64_t modifier)
+    };
+ }
+ 
++/* Same as pan_afbc_superblock_size_el() but counted in bytes
++ * instead of pixels. This could involve some alignment
++ * padding for some YUV formats; we also need to know the plane
++ * we're dealing with to know the blocksize */
++static inline uint32_t
++pan_afbc_superblock_size_B(enum pipe_format format, uint64_t modifier,
++                           unsigned plane_idx)
++{
++   struct pan_image_block_size sb_size_el =
++      pan_afbc_superblock_size_el(format, modifier);
++   uint32_t size_B = sb_size_el.width * sb_size_el.height *
++      pan_format_get_plane_blocksize(format, plane_idx);
++
++   /* For sparse or tiled formats, each superblock payload must be
++    * rounded up to a multiple of 128 bytes. For most formats this
++    * will happen naturally, but for a few 10 bit ones it won't.
++    * Add an assert so we see if anything unexpected happens.
++    */
++   switch (format) {
++   case PIPE_FORMAT_R10G10B10_420_UNORM_PACKED:
++   case PIPE_FORMAT_R10_G10B10_420_UNORM:
++   case PIPE_FORMAT_R10_G10B10_422_UNORM:
++      /* expected not to already be aligned */
++      break;
++   default:
++      /* verify that they are aligned */
++      assert(size_B % 128 == 0);
++      break;
++   }
++   if (modifier & (AFBC_FORMAT_MOD_SPARSE | AFBC_FORMAT_MOD_TILED))
++      size_B = ALIGN_POT(size_B, 128);
++
++   return size_B;
++}
++
+ /*
+  * Given an AFBC modifier, return the render size.
+  */
+diff --git a/src/panfrost/lib/pan_mod.c b/src/panfrost/lib/pan_mod.c
+index 352de44..b9e255a 100644
+--- a/src/panfrost/lib/pan_mod.c
++++ b/src/panfrost/lib/pan_mod.c
+@@ -30,11 +30,8 @@ pan_mod_afbc_get_wsi_row_pitch(const struct pan_image *image,
+    const struct pan_image_layout *layout = &image->planes[plane_idx]->layout;
+    const unsigned header_row_stride_B =
+       layout->slices[mip_level].afbc.header.row_stride_B;
+-   const struct pan_image_block_size tile_extent_el =
+-      pan_afbc_superblock_size_el(props->format, props->modifier);
+    const unsigned tile_payload_size_B =
+-      tile_extent_el.width * tile_extent_el.height *
+-      pan_format_get_plane_blocksize(props->format, plane_idx);
++      pan_afbc_superblock_size_B(props->format, props->modifier, plane_idx);
+    const unsigned tile_row_payload_size_B =
+       pan_afbc_stride_blocks(props->format,
+                              props->modifier, header_row_stride_B) *
+@@ -74,11 +71,8 @@ pan_mod_afbc_init_slice_layout(
+    unsigned row_align_mask = pan_afbc_header_row_stride_align(
+                                 PAN_ARCH, props->format, props->modifier) -
+                              1;
+-   struct pan_image_block_size afbc_tile_extent_el =
+-      pan_afbc_superblock_size_el(props->format, props->modifier);
+    unsigned afbc_tile_payload_size_B =
+-      afbc_tile_extent_el.width * afbc_tile_extent_el.height *
+-      pan_format_get_plane_blocksize(props->format, plane_idx);
++      pan_afbc_superblock_size_B(props->format, props->modifier, plane_idx);
+ 
+    struct pan_image_block_size align_px =
+       pan_afbc_renderblock_size(props->modifier);
+diff --git a/src/panfrost/lib/tests/test-layout.cpp b/src/panfrost/lib/tests/test-layout.cpp
+index b168e19..4910541 100644
+--- a/src/panfrost/lib/tests/test-layout.cpp
++++ b/src/panfrost/lib/tests/test-layout.cpp
+@@ -610,6 +610,19 @@ format_can_do_mod(unsigned arch, enum pipe_format format, unsigned plane_idx,
+    }
+ }
+ 
++static bool
++format_is_yuv10bit(enum pipe_format format)
++{
++   switch (format) {
++   case PIPE_FORMAT_R10G10B10_420_UNORM_PACKED:
++   case PIPE_FORMAT_R10_G10B10_420_UNORM:
++   case PIPE_FORMAT_R10_G10B10_422_UNORM:
++      return true;
++   default:
++      return false;
++   }
++}
++
+ static unsigned
+ offset_align_for_mod(unsigned arch, const struct pan_image_props *iprops,
+                      unsigned plane_idx)
+@@ -629,6 +642,25 @@ offset_align_for_mod(unsigned arch, const struct pan_image_props *iprops,
+    }
+ }
+ 
++static unsigned
++afbc_sb_size_bytes(enum pipe_format format, uint64_t modifier, unsigned plane_idx)
++{
++   unsigned fmt_blksz_B = pan_format_get_plane_blocksize(format, plane_idx);
++   unsigned sb_width_el = pan_afbc_superblock_width(modifier) /
++      util_format_get_blockwidth(format);
++   unsigned sb_height_el = pan_afbc_superblock_height(modifier) /
++      util_format_get_blockheight(format);
++   unsigned sb_el_sz = sb_width_el * sb_height_el * fmt_blksz_B;
++
++   /* need to explicitly round up 10 bit yuv;
++    * other formats should already be 128 byte aligned */
++   if (format_is_yuv10bit(format))
++      sb_el_sz = (sb_el_sz + 127U) & ~127U;
++   else
++      assert(sb_el_sz % 128 == 0);
++   return sb_el_sz;
++}
++
+ static unsigned
+ row_align_for_mod(unsigned arch, const struct pan_image_props *iprops,
+                   unsigned plane_idx)
+@@ -640,14 +672,14 @@ row_align_for_mod(unsigned arch, const struct pan_image_props *iprops,
+       unsigned hdr_row_align =
+          pan_afbc_header_row_stride_align(arch, format, modifier);
+       unsigned ntiles = hdr_row_align / AFBC_HEADER_BYTES_PER_TILE;
+-      unsigned sb_width_el = pan_afbc_superblock_width(modifier) /
+-                             util_format_get_blockwidth(format);
++      unsigned sb_size_B = afbc_sb_size_bytes(
++         iprops->format, iprops->modifier, plane_idx);
++      unsigned sb_height_el = pan_afbc_superblock_height(modifier);
+ 
+       assert(pan_afbc_superblock_width(modifier) %
+                 util_format_get_blockwidth(format) ==
+              0);
+-      return ntiles * sb_width_el *
+-             pan_format_get_plane_blocksize(format, plane_idx);
++      return ntiles * sb_size_B / sb_height_el;
+    } else if (drm_is_afrc(modifier)) {
+       unsigned row_align = pan_afrc_buffer_alignment_from_modifier(modifier);
+       struct pan_image_block_size tile_size_px =
+@@ -681,14 +713,10 @@ default_wsi_row_pitch(unsigned arch, const struct pan_image_props *iprops,
+    assert(width_px % util_format_get_blockwidth(format) == 0);
+ 
+    if (drm_is_afbc(modifier)) {
+-      unsigned sb_width_el = pan_afbc_superblock_width(modifier) /
+-                             util_format_get_blockwidth(format);
+-      unsigned sb_height_el = pan_afbc_superblock_height(modifier) /
+-                              util_format_get_blockheight(format);
+       unsigned ntiles =
+          DIV_ROUND_UP(width_px, pan_afbc_superblock_width(modifier));
+-      unsigned tile_row_size_B =
+-         sb_width_el * sb_height_el * fmt_blksz_B * ntiles;
++      unsigned tile_row_size_B = ntiles *
++         afbc_sb_size_bytes(format, modifier, plane_idx);;
+ 
+       assert(pan_afbc_superblock_width(modifier) %
+                 util_format_get_blockwidth(format) ==
+@@ -751,7 +779,6 @@ TEST(WSI, Import)
+             if (!(ftable[fmt].bind & IMAGE_FORMAT))
+                continue;
+ 
+-
+             struct pan_image_props iprops = {
+                .modifier = mods[m],
+                .format = (enum pipe_format)fmt,
+@@ -829,7 +856,6 @@ TEST(WSI, Import)
+ 
+                EXPECT_IMPORT_SUCCESS(arch, &iprops, p, &wsi_layout, &layout,
+                                      "tightly packed lines");
+-
+                wsi_layout.wsi_row_pitch_B =
+                   default_row_pitch_B + row_align_req_B;
+                EXPECT_IMPORT_SUCCESS(arch, &iprops, p, &wsi_layout, &layout,
+diff --git a/src/panfrost/vulkan/csf/panvk_cmd_buffer.h b/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
+index cdebfcc..651c6ef 100644
+--- a/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
++++ b/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
+@@ -573,6 +573,7 @@ struct panvk_cmd_buffer {
+       struct panvk_tls_state tls;
+       bool contains_timestamp_queries;
+       bool uses_poly_heap;
++      bool frag_ro_l1_clean;
+ 
+       struct panvk_cond_render_state cond_render;
+    } state;
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
+index 41574ec..66eabe4 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
+@@ -548,8 +548,23 @@ collect_cs_deps(struct panvk_cmd_buffer *cmdbuf, const VkDependencyInfo *info,
+       /* skip the tiler subqueue self-wait because we use the same
+        * scoreboard slot for the idvs jobs
+        */
+-      wait_masks[PANVK_SUBQUEUE_VERTEX_TILER] &=
+-         ~BITFIELD_BIT(PANVK_SUBQUEUE_VERTEX_TILER);
++      if (wait_masks[PANVK_SUBQUEUE_VERTEX_TILER] &
++          BITFIELD_BIT(PANVK_SUBQUEUE_VERTEX_TILER)) {
++         /* the self-wait is still needed to synchronize across subqueues
++          * though, so we can't drop it if any other subqueues wait on the
++          * tiler subqueue
++          */
++         bool self_wait_needed = false;
++         for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
++            if (i != PANVK_SUBQUEUE_VERTEX_TILER)
++               self_wait_needed |=
++                  wait_masks[i] & BITFIELD_BIT(PANVK_SUBQUEUE_VERTEX_TILER);
++         }
++
++         if (!self_wait_needed)
++            wait_masks[PANVK_SUBQUEUE_VERTEX_TILER] &=
++               ~BITFIELD_BIT(PANVK_SUBQUEUE_VERTEX_TILER);
++      }
+    }
+ 
+    for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
+@@ -704,6 +719,7 @@ emit_barrier_insert_waits(struct cs_builder *b, struct panvk_cmd_buffer *cmdbuf,
+ static void
+ emit_barrier_csf(struct panvk_cmd_buffer *cmdbuf, struct panvk_cs_deps deps)
+ {
++   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+    uint32_t wait_subqueue_mask = 0;
+    uint32_t utrace_subqueue_mask = 0;
+    for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
+@@ -713,6 +729,48 @@ emit_barrier_csf(struct panvk_cmd_buffer *cmdbuf, struct panvk_cs_deps deps)
+       assert(!(deps.dst[i].wait_subqueue_mask & BITFIELD_BIT(i)));
+ 
+       wait_subqueue_mask |= deps.dst[i].wait_subqueue_mask;
++   }
++
++   /* Opt C: if the fragment subqueue already drained all iters and invalidated RO
++    * L1 caches (e.g., at pass end barrier) and no GPU work was recorded since,
++    * skip redundant FRAGMENT-only RO L1 barriers (e.g., CmdBeginRendering LOAD). */
++   if (cmdbuf->state.frag_ro_l1_clean && !deps.needs_fb_barrier &&
++       wait_subqueue_mask == 0 && !deps.dst[PANVK_SUBQUEUE_FRAGMENT].conditional &&
++       deps.src[PANVK_SUBQUEUE_FRAGMENT].cache_flush.l2 == MALI_CS_FLUSH_MODE_NONE &&
++       deps.src[PANVK_SUBQUEUE_FRAGMENT].cache_flush.lsc == MALI_CS_FLUSH_MODE_NONE &&
++       deps.src[PANVK_SUBQUEUE_FRAGMENT].cache_flush.others == MALI_CS_OTHER_FLUSH_MODE_INVALIDATE) {
++      bool other_subqueues_nop = true;
++      for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
++         if (i != PANVK_SUBQUEUE_FRAGMENT &&
++             (deps.src[i].wait_sb_mask != 0 ||
++              !panvk_cache_flush_is_nop(&deps.src[i].cache_flush))) {
++            other_subqueues_nop = false;
++            break;
++         }
++      }
++      if (other_subqueues_nop)
++         return;
++   }
++
++   for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
++      /* Opt A: If this subqueue only invalidates RO L1 caches on the consumer side after
++       * waiting on producer subqueue(s) that already invalidate RO L1 before signaling,
++       * skip the redundant flush + IMM_FLUSH stall on this subqueue. */
++      if (deps.src[i].wait_sb_mask == 0 &&
++          deps.src[i].cache_flush.l2 == MALI_CS_FLUSH_MODE_NONE &&
++          deps.src[i].cache_flush.lsc == MALI_CS_FLUSH_MODE_NONE &&
++          deps.src[i].cache_flush.others == MALI_CS_OTHER_FLUSH_MODE_INVALIDATE &&
++          deps.dst[i].wait_subqueue_mask != 0) {
++         bool covered = true;
++         u_foreach_bit(j, deps.dst[i].wait_subqueue_mask) {
++            if (deps.src[j].cache_flush.others != MALI_CS_OTHER_FLUSH_MODE_INVALIDATE) {
++               covered = false;
++               break;
++            }
++         }
++         if (covered)
++            deps.src[i].cache_flush.others = MALI_CS_OTHER_FLUSH_MODE_NONE;
++      }
+ 
+       if (deps.src[i].wait_sb_mask || deps.dst[i].wait_subqueue_mask ||
+           !panvk_cache_flush_is_nop(&deps.src[i].cache_flush))
+@@ -792,6 +850,14 @@ emit_barrier_csf(struct panvk_cmd_buffer *cmdbuf, struct panvk_cs_deps deps)
+       panvk_per_arch(panvk_instr_end_work)(
+          i, cmdbuf, PANVK_INSTR_WORK_TYPE_BARRIER, &info);
+    }
++
++   cmdbuf->state.frag_ro_l1_clean =
++      !deps.needs_fb_barrier &&
++      deps.src[PANVK_SUBQUEUE_FRAGMENT].wait_sb_mask == dev->csf.sb.all_iters_mask &&
++      deps.src[PANVK_SUBQUEUE_FRAGMENT].cache_flush.others == MALI_CS_OTHER_FLUSH_MODE_INVALIDATE &&
++      deps.dst[PANVK_SUBQUEUE_FRAGMENT].wait_subqueue_mask == 0 &&
++      !cmdbuf->state.cond_render.enabled &&
++      !cmdbuf->state.cond_render.inherited;
+ }
+ 
+ void
+@@ -835,6 +901,7 @@ panvk_per_arch(emit_barrier)(struct panvk_cmd_buffer *cmdbuf,
+          emit_barrier_csf(cmdbuf, post);
+       }
+ 
++      cmdbuf->state.frag_ro_l1_clean = false;
+       return;
+    }
+ 
+@@ -851,8 +918,10 @@ panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
+ 
+    panvk_per_arch(add_cs_deps)(cmdbuf, pDependencyInfo, &deps, false);
+ 
+-   if (deps.needs_fb_barrier)
++   if (deps.needs_fb_barrier) {
+       panvk_per_arch(cmd_fb_barrier)(cmdbuf);
++      cmdbuf->state.frag_ro_l1_clean = false;
++   }
+ 
+    uint32_t max_crc_count = pDependencyInfo->imageMemoryBarrierCount;
+    STACK_ARRAY(uint64_t, crc_addrs, max_crc_count);
+@@ -1187,6 +1256,7 @@ panvk_cmd_invalidate_state(struct panvk_cmd_buffer *cmdbuf)
+ 
+    vk_dynamic_graphics_state_dirty_all(&cmdbuf->vk.dynamic_graphics_state);
+    gfx_state_set_all_dirty(cmdbuf);
++   cmdbuf->state.frag_ro_l1_clean = false;
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_dispatch.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_dispatch.c
+index c1ebd37..2cc81ac 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_dispatch.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_dispatch.c
+@@ -359,6 +359,8 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
+    if (!panvk_priv_mem_check_alloc(cs->spd))
+       return;
+ 
++   cmdbuf->state.frag_ro_l1_clean = false;
++
+    panvk_stats_add_dispatch(cmdbuf, cs, info);
+ 
+    const struct panvk_shader_desc_info *cs_desc_info =
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index 0fd7708..022c3a6 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -4836,6 +4836,8 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
+    if (!vs || !panvk_priv_mem_check_alloc(vs->spd))
+       return;
+ 
++   cmdbuf->state.frag_ro_l1_clean = false;
++
+    if (!draw.indirect.buffer_dev_addr)
+       panvk_stats_add_draw(&cmdbuf->state.gfx, &cmdbuf->vk.dynamic_graphics_state, &draw);
+ 
+@@ -5673,6 +5675,8 @@ flush_tiling(struct panvk_cmd_buffer *cmdbuf)
+    if (!cmdbuf->state.gfx.render.tiler && !inherits_render_ctx(cmdbuf))
+       return;
+ 
++   cmdbuf->state.frag_ro_l1_clean = false;
++
+    /* Flush the tiling operations and signal the internal sync object. */
+    cs_finish_tiling(b);
+ 
+@@ -5939,6 +5943,7 @@ cs_emit_static_fragment_state(struct cs_builder *b,
+ static VkResult
+ issue_fragment_jobs(struct panvk_cmd_buffer *cmdbuf)
+ {
++   cmdbuf->state.frag_ro_l1_clean = false;
+    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+    const struct cs_tracing_ctx *tracing_ctx =
+       &cmdbuf->state.cs[PANVK_SUBQUEUE_FRAGMENT].tracing;
+@@ -6320,6 +6325,7 @@ panvk_per_arch(CmdEndRendering2KHR)(
+    if (!suspending) {
+       /* If no draw was performed, we should ensure sample count is valid and that we emit tile size */
+       panvk_per_arch(cmd_select_tile_size)(cmdbuf);
++      cmdbuf->state.frag_ro_l1_clean = false;
+ 
+       const struct pan_fb_load *fb_load = &cmdbuf->state.gfx.render.fb.load;
+       bool clear = fb_load->z.in_bounds_load == PAN_FB_LOAD_CLEAR ||
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_event.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_event.c
+index d02c239..28c565b 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_event.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_event.c
+@@ -175,6 +175,8 @@ cmd_wait_event(struct panvk_cmd_buffer *cmdbuf, struct panvk_event *event,
+ {
+    struct panvk_cs_deps deps = {0};
+ 
++   cmdbuf->state.frag_ro_l1_clean = false;
++
+    panvk_per_arch(add_cs_deps)(cmdbuf, info, &deps, false);
+ 
+    STACK_ARRAY(uint64_t, crc_addrs, info->imageMemoryBarrierCount);
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_precomp.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_precomp.c
+index 33ddbbf..4c9af08 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_precomp.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_precomp.c
+@@ -31,6 +31,7 @@ panvk_per_arch(dispatch_precomp)(struct panvk_precomp_ctx *ctx,
+ 
+ 
+    struct panvk_cmd_buffer *cmdbuf = ctx->cmdbuf;
++   cmdbuf->state.frag_ro_l1_clean = false;
+    const enum panvk_subqueue_id subq =
+       ctx->on_vt ? PANVK_SUBQUEUE_VERTEX_TILER : PANVK_SUBQUEUE_COMPUTE;
+    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_meta.c b/src/panfrost/vulkan/panvk_vX_cmd_meta.c
+index b8df196..b6708ee 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_meta.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_meta.c
+@@ -113,6 +113,7 @@ meta_compute_start(struct panvk_cmd_buffer *cmdbuf,
+    save_ctx->cond_render_inherited = cmdbuf->state.cond_render.inherited;
+    cmdbuf->state.cond_render.enabled = false;
+    cmdbuf->state.cond_render.inherited = false;
++   cmdbuf->state.frag_ro_l1_clean = false;
+ #endif
+ 
+ #if PAN_ARCH >= 10
+@@ -217,6 +218,7 @@ meta_gfx_start(struct panvk_cmd_buffer *cmdbuf,
+    save_ctx->cond_render_inherited = cmdbuf->state.cond_render.inherited;
+    cmdbuf->state.cond_render.enabled = false;
+    cmdbuf->state.cond_render.inherited = false;
++   cmdbuf->state.frag_ro_l1_clean = false;
+ #endif
+ 
+ #if PAN_ARCH >= 10
+diff --git a/src/panfrost/vulkan/panvk_vX_device.c b/src/panfrost/vulkan/panvk_vX_device.c
+index cf7a2f3..02f585d 100644
+--- a/src/panfrost/vulkan/panvk_vX_device.c
++++ b/src/panfrost/vulkan/panvk_vX_device.c
+@@ -663,7 +663,12 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
+    device->vk.shader_ops = &panvk_per_arch(device_shader_ops);
+    device->vk.check_status = panvk_device_check_status;
+    device->vk.get_timestamp = panvk_device_get_timestamp;
+-   device->vk.copy_sync_payloads = vk_drm_syncobj_copy_payloads;
++   /* drm syncobj payload copies do not exist on kbase: leave NULL so the runtime
++    * (vk_android.c, wsi) falls back to a plain QueueSubmit2. */
++   device->vk.copy_sync_payloads =
++      pan_kmod_dev_is_kbase(physical_device->kmod.dev)
++         ? NULL
++         : vk_drm_syncobj_copy_payloads;
+ 
+    device->kmod.allocator = (struct pan_kmod_allocator){
+       .zalloc = panvk_kmod_zalloc,
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index 853bc10..545a218 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -584,46 +584,83 @@ panvk_preprocess_nir(struct vk_physical_device *vk_pdev,
+    }
+ }
+ 
+-/* Float colour outputs can reach the blend unit as f16 when every colour
+- * attachment is UNORM/SRGB with at most 8 bits per channel: f16 keeps 11
+- * mantissa bits, so the stored value moves by at most one LSB (the same
+- * trade AMD makes with its FP16 export for 8-bit targets). It halves the
+- * BLEND staging registers, worth ~13% of blended fill on the G725 (v10+ only,
+- * where it was measured). Needs the formats at compile time, so shader
+- * objects and FS-only libraries keep f32.
+- */
+ static bool
+-panvk_fs_color_f16(const struct vk_graphics_pipeline_state *state)
++vk_format_is_f16_export_safe(VkFormat vkfmt)
++{
++   switch (vkfmt) {
++   case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
++   case VK_FORMAT_R16_SFLOAT:
++   case VK_FORMAT_R16G16_SFLOAT:
++   case VK_FORMAT_R16G16B16A16_SFLOAT:
++      return true;
++   default:
++      break;
++   }
++
++   const struct util_format_description *desc =
++      util_format_description(vk_format_to_pipe_format(vkfmt));
++   if (!desc || !desc->is_unorm)
++      return false;
++   for (unsigned c = 0; c < desc->nr_channels; c++) {
++      if (desc->channel[c].size > 8)
++         return false;
++   }
++   return true;
++}
++
++/* Float colour outputs can reach the blend unit as f16 when the target
++ * attachment is UNORM/SRGB <= 8 bits per channel or an exact-f16-range float
++ * format (B10G11R11_UFLOAT, R16*_SFLOAT): f16 keeps 11 mantissa bits (and 5
++ * exponent bits), halving BLEND staging registers per RT in MRT passes. Needs
++ * the formats at compile time, so shader objects and FS-only libraries return 0.
++ */
++static uint32_t
++panvk_fs_color_f16_mask(const struct vk_graphics_pipeline_state *state)
+ {
+    if (PAN_ARCH < 10 || !state || !state->rp ||
+        !vk_render_pass_state_has_attachment_info(state->rp))
+-      return false;
++      return 0;
+ 
+-   bool any = false;
++   if (BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_COLOR_ATTACHMENT_MAP)) {
++      bool any = false;
++      for (unsigned i = 0; i < state->rp->color_attachment_count; i++) {
++         VkFormat vkfmt = state->rp->color_attachment_formats[i];
++         if (vkfmt == VK_FORMAT_UNDEFINED)
++            continue;
++         if (!vk_format_is_f16_export_safe(vkfmt))
++            return 0;
++         any = true;
++      }
++      return any ? BITFIELD_MASK(MAX_RTS) : 0;
++   }
++
++   uint32_t mask = 0;
+    for (unsigned i = 0; i < state->rp->color_attachment_count; i++) {
+       VkFormat vkfmt = state->rp->color_attachment_formats[i];
+       if (vkfmt == VK_FORMAT_UNDEFINED)
+          continue;
+ 
+-      const struct util_format_description *desc =
+-         util_format_description(vk_format_to_pipe_format(vkfmt));
+-      if (!desc || !desc->is_unorm)
+-         return false;
+-      for (unsigned c = 0; c < desc->nr_channels; c++) {
+-         if (desc->channel[c].size > 8)
+-            return false;
+-      }
+-      any = true;
++      uint8_t loc = state->cal ? state->cal->color_map[i] : i;
++      if (loc < MAX_RTS && vk_format_is_f16_export_safe(vkfmt))
++         mask |= BITFIELD_BIT(loc);
+    }
+-   return any;
++   return mask;
+ }
+ 
+ static bool
+ lower_fs_color_f16(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+ {
+    if (intr->intrinsic != nir_intrinsic_store_output ||
+-       nir_intrinsic_src_type(intr) != nir_type_float32 ||
+-       nir_intrinsic_io_semantics(intr).location < FRAG_RESULT_DATA0)
++       nir_intrinsic_src_type(intr) != nir_type_float32)
++      return false;
++
++   unsigned location = nir_intrinsic_io_semantics(intr).location;
++   if (location < FRAG_RESULT_DATA0)
++      return false;
++
++   const uint32_t f16_mask = *(const uint32_t *)data;
++   unsigned loc = location - FRAG_RESULT_DATA0;
++   if (loc >= MAX_RTS || !(f16_mask & BITFIELD_BIT(loc)))
+       return false;
+ 
+    b->cursor = nir_before_instr(&intr->instr);
+@@ -684,8 +721,9 @@ panvk_hash_state(struct vk_physical_device *device,
+          _mesa_blake3_update(&blake3_ctx, state->ial, sizeof(*state->ial));
+ 
+       if (stages & VK_SHADER_STAGE_FRAGMENT_BIT) {
+-         const bool color_f16 = panvk_fs_color_f16(state);
+-         _mesa_blake3_update(&blake3_ctx, &color_f16, sizeof(color_f16));
++         const uint32_t color_f16_mask = panvk_fs_color_f16_mask(state);
++         _mesa_blake3_update(&blake3_ctx, &color_f16_mask,
++                             sizeof(color_f16_mask));
+       }
+    }
+ 
+@@ -2595,9 +2633,10 @@ panvk_compile_shader(struct panvk_device *dev,
+ 
+       nir_assign_io_var_locations(nir, nir_var_shader_out);
+       panvk_lower_nir_io(nir);
+-      if (panvk_fs_color_f16(state))
++      uint32_t color_f16_mask = panvk_fs_color_f16_mask(state);
++      if (color_f16_mask)
+          NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_fs_color_f16,
+-                  nir_metadata_control_flow, NULL);
++                  nir_metadata_control_flow, &color_f16_mask);
+ 
+       /* Lower FS outputs now so that we can lower load_blend_descriptor_pan
+        * to a driver-provided FAU instead of using the blend descriptors
+-- 
+2.55.0
+
