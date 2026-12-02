@@ -69,7 +69,8 @@ Verified directly on `/dev/mali0` (`mali_kbase` CSF 1.0):
 
 - [`probes/`](probes/) — On-device Vulkan & `mali_kbase` test probes (`vk_probe_g720.c`, `vk_probe_g720_v2.c`, `kbase_sparse_probe.c`).
 - [`patches/`](patches/) — Full clean patch series (`0001`–`0019`) against `JimVulkan/mali-panvk`.
-- [`docs/`](docs/) — Hardware profile (`hardware_mt6899_r49.json`) and technical notes.
+- [`scripts/`](scripts/) — Packaging and report comparison scripts (`package_dual.py`, `compare_reports.py`).
+- [`docs/`](docs/) — Hardware profile (`hardware_mt6899_r49.json`), build guide, and [`ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md) (all bugs, `dmesg` findings, and full rebuild-from-zero instructions).
 - [`NOTICE.txt`](NOTICE.txt) & [`LICENSE`](LICENSE) — MIT license and third-party notices.
 
 ---
