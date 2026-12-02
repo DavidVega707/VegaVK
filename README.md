@@ -11,10 +11,13 @@
 
 Download the ready-to-use driver ZIPs from the **[Releases](../../releases)** page:
 
-| Package | Branch | Status | Highlights |
+| Package | Branch / Tag | Status | Highlights |
 | :--- | :--- | :--- | :--- |
-| **`VegaVK-G720-mt6899-v1.1.0.1-frontier.zip`** | `v1.1.0-frontier` | **Recommended / Stable** | Full frontier feature set + `inheritedQueries` (`occlusion` + `pipelineStatistics`) + `depthBounds` + `>512` CSF indirect CS buffers |
+| **`VegaVK-G720-mt6899-v1.1.0.1-frontier.zip`** | `v1.1.0-frontier` | **Latest / Recommended** | Full frontier feature set + `inheritedQueries` (`occlusion` + `pipelineStatistics`) + `depthBounds` + `>512` CSF indirect CS buffers |
 | **`VegaVK-G720-mt6899-v1.1.0-exp-sparse.zip`** | `v1.1.0-exp-sparse` | **Experimental** | Everything in `v1.1.0.1-frontier` + `sparseBinding`, `sparseResidencyBuffer`, `sparseResidencyImage2D` via `KBASE_IOCTL_MEM_ALIAS` |
+| **`VegaVK-G720-mt6899-v1.0.6.5.zip`** | `v1.0.6.5` | **High-Score / Record** | Benchmark-tuned `v1.0.6` build (highest web/FauxVkDB score among the `v1.0.x` series) |
+| **`VegaVK-G720-mt6899-v1.0.6.zip`** | `v1.0.6` | **Rock-Solid Stable** | Most stable daily-driver release for general emulation |
+| **`VegaVK-G720-mt6899-v1.0.5.zip`** | `v1.0.5` | **Legacy Baseline** | Initial `mt6899` baseline release |
 
 > **Compatibility note:** Both ZIPs package `libvulkan_panfrost.so` with Adrenotools-compatible `meta.json` (`minApi: 31`) for Android emulators/loaders (GameHub, Winlator, Eden/Sudachi, etc.).
 
