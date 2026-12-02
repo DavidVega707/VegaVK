@@ -78,6 +78,7 @@ Verified directly on `/dev/mali0` (`mali_kbase` CSF 1.0):
 ## Credits & License
 
 - **VegaVK Changes & Builds:** [DavidVega707](https://github.com/DavidVega707)
+- **Full Mesa/PanVK Source Fork:** [DavidVega707/mali-panvk](https://github.com/DavidVega707/mali-panvk)
 - **Original `mali_kbase` Port:** [JimVulkan/mali-panvk](https://github.com/JimVulkan/mali-panvk)
 - **Upstream Driver & Compiler:** Mesa 3D Graphics Library authors (PanVK / Panfrost / NIR)
 
