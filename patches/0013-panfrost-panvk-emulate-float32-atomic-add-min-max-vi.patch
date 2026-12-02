@@ -1,0 +1,87 @@
+From 35847c00dbc4f4f5dcf2c798d2db3afc2f0d16fa Mon Sep 17 00:00:00 2001
+From: DavidVega707 <71233090+DavidVega707@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 01:11:26 -0600
+Subject: [PATCH 13/19] panfrost/panvk: emulate float32 atomic add/min/max via
+ nir_lower_atomics
+
+---
+ src/panfrost/compiler/bifrost/bifrost_nir.c    | 15 +++++++++++++++
+ src/panfrost/vulkan/panvk_vX_physical_device.c | 15 +++++++++++----
+ 2 files changed, 26 insertions(+), 4 deletions(-)
+
+diff --git a/src/panfrost/compiler/bifrost/bifrost_nir.c b/src/panfrost/compiler/bifrost/bifrost_nir.c
+index 34823c9..90661d4 100644
+--- a/src/panfrost/compiler/bifrost/bifrost_nir.c
++++ b/src/panfrost/compiler/bifrost/bifrost_nir.c
+@@ -833,6 +833,20 @@ static bool pan_nir_lower_buf_image_access(nir_shader *nir, unsigned arch);
+ static bool bi_should_idvs(nir_shader *nir, const struct pan_compile_inputs *inputs);
+ static bool bifrost_nir_lower_vs_atomics(nir_shader *nir);
+ 
++static bool
++bi_atomic_supported(const nir_instr *instr, UNUSED const void *data)
++{
++   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++   switch (nir_intrinsic_atomic_op(intr)) {
++   case nir_atomic_op_fadd:
++   case nir_atomic_op_fmin:
++   case nir_atomic_op_fmax:
++      return false;
++   default:
++      return true;
++   }
++}
++
+ void
+ bifrost_postprocess_nir(nir_shader *nir,
+                         const struct pan_compile_inputs *inputs,
+@@ -923,6 +937,7 @@ bifrost_postprocess_nir(nir_shader *nir,
+ 
+    NIR_PASS(_, nir, pan_nir_lower_tex, gpu_arch);
+    NIR_PASS(_, nir, pan_nir_lower_image, gpu_arch);
++   NIR_PASS(_, nir, nir_lower_atomics, bi_atomic_supported);
+ 
+    /* Remove useless movs left behind from lower_io_to_scalar/vectorize_io */
+    NIR_PASS(_, nir, nir_opt_copy_prop);
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index 127827f..8938421 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -224,6 +224,7 @@ panvk_per_arch(get_physical_device_extensions)(
+       .EXT_scalar_block_layout = true,
+       .EXT_separate_stencil_usage = true,
+       .EXT_shader_atomic_float = true,
++      .EXT_shader_atomic_float2 = true,
+       .EXT_shader_demote_to_helper_invocation = true,
+       .EXT_shader_image_atomic_int64 = PAN_ARCH >= 9,
+       .EXT_shader_module_identifier = true,
+@@ -735,17 +736,23 @@ panvk_per_arch(get_physical_device_features)(
+ 
+       /* VK_EXT_shader_atomic_float */
+       .shaderBufferFloat32Atomics = true,
+-      .shaderBufferFloat32AtomicAdd = false,
++      .shaderBufferFloat32AtomicAdd = true,
+       .shaderBufferFloat64Atomics = false,
+       .shaderBufferFloat64AtomicAdd = false,
+       .shaderSharedFloat32Atomics = true,
+-      .shaderSharedFloat32AtomicAdd = false,
++      .shaderSharedFloat32AtomicAdd = true,
+       .shaderSharedFloat64Atomics = false,
+       .shaderSharedFloat64AtomicAdd = false,
+       .shaderImageFloat32Atomics = true,
+-      .shaderImageFloat32AtomicAdd = false,
++      .shaderImageFloat32AtomicAdd = true,
+       .sparseImageFloat32Atomics = has_sparse,
+-      .sparseImageFloat32AtomicAdd = false,
++      .sparseImageFloat32AtomicAdd = has_sparse,
++
++      /* VK_EXT_shader_atomic_float2 */
++      .shaderBufferFloat32AtomicMinMax = true,
++      .shaderSharedFloat32AtomicMinMax = true,
++      .shaderImageFloat32AtomicMinMax = true,
++      .sparseImageFloat32AtomicMinMax = has_sparse,
+ 
+       /* VK_EXT_shader_image_atomic_int64 */
+       .shaderImageInt64Atomics = PAN_ARCH >= 9,
+-- 
+2.55.0
+

@@ -1,0 +1,151 @@
+From 22dbdb9294bbb8aa6663159c9cbf2c9aa384c662 Mon Sep 17 00:00:00 2001
+From: DavidVega707 <71233090+DavidVega707@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 01:24:09 -0600
+Subject: [PATCH 14/19] panvk: enable VK_EXT_shader_object on Valhall (PAN_ARCH
+ >= 9)
+
+---
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c    | 14 ++++++++++----
+ src/panfrost/vulkan/panvk_vX_physical_device.c |  6 ++++--
+ src/panfrost/vulkan/panvk_vX_shader.c          | 18 ++++++++++++------
+ 3 files changed, 26 insertions(+), 12 deletions(-)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index d29d764..00829b7 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -3810,9 +3810,12 @@ gs_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw,
+    if (!gs_shader)
+       return;
+    const struct panvk_shader_variant *gs = panvk_shader_only_variant(gs_shader);
++   const struct panvk_shader_variant *hw_vs =
++      panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
+    const struct panvk_shader_variant *vs =
+-      poly ? &cmdbuf->state.gfx.vs.shader->variants[PANVK_VS_VARIANT_POLY_REC]
+-           : panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
++      (poly || !hw_vs->gs.vs_for_gs)
++         ? &cmdbuf->state.gfx.vs.shader->variants[PANVK_VS_VARIANT_POLY_REC]
++         : hw_vs;
+    const struct panvk_shader_variant *rast =
+       poly ? &cmdbuf->state.gfx.vs.shader->variants[PANVK_VS_VARIANT_POLY_RAST]
+            : panvk_shader_gs_rast_variant(gs_shader);
+@@ -4159,7 +4162,10 @@ tess_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw, u
+    if (!tcs_shader || !tes_shader || !dev->tess_heap)
+       return;
+ 
+-   const struct panvk_shader_variant *vs = panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
++   const struct panvk_shader_variant *hw_vs = panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
++   const struct panvk_shader_variant *vs =
++      hw_vs->gs.vs_for_gs ? hw_vs
++                          : &cmdbuf->state.gfx.vs.shader->variants[PANVK_VS_VARIANT_POLY_REC];
+    const struct panvk_shader_variant *tcs = panvk_shader_only_variant(tcs_shader);
+    const struct panvk_shader_variant *tes = panvk_shader_only_variant(tes_shader);
+    const struct panvk_shader_variant *gs =
+@@ -4779,7 +4785,7 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
+    VkResult result;
+ 
+    /* If there's no vertex shader, we can skip the draw. */
+-   if (!panvk_priv_mem_check_alloc(vs->spd))
++   if (!vs || !panvk_priv_mem_check_alloc(vs->spd))
+       return;
+ 
+    if (!draw.indirect.buffer_dev_addr)
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index 8938421..3356fa2 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -225,6 +225,7 @@ panvk_per_arch(get_physical_device_extensions)(
+       .EXT_separate_stencil_usage = true,
+       .EXT_shader_atomic_float = true,
+       .EXT_shader_atomic_float2 = true,
++      .EXT_shader_object = PAN_ARCH >= 9,
+       .EXT_shader_demote_to_helper_invocation = true,
+       .EXT_shader_image_atomic_int64 = PAN_ARCH >= 9,
+       .EXT_shader_module_identifier = true,
+@@ -586,7 +587,7 @@ panvk_per_arch(get_physical_device_features)(
+       .extendedDynamicState2PatchControlPoints = true,
+ 
+       /* VK_EXT_extended_dynamic_state3 */
+-      .extendedDynamicState3TessellationDomainOrigin = false,
++      .extendedDynamicState3TessellationDomainOrigin = true,
+       .extendedDynamicState3DepthClampEnable = true,
+       .extendedDynamicState3PolygonMode = true,
+       .extendedDynamicState3RasterizationSamples = true,
+@@ -729,6 +730,7 @@ panvk_per_arch(get_physical_device_features)(
+       .shaderModuleIdentifier = true,
+ 
+       /* VK_EXT_shader_replicated_composites */
++      .shaderObject = PAN_ARCH >= 9,
+       .shaderReplicatedComposites = true,
+ 
+       /* VK_EXT_shader_uniform_buffer_unsized_array */
+@@ -1362,7 +1364,7 @@ panvk_per_arch(get_physical_device_properties)(
+       /* We do not currently support VK_EXT_shader_object but this is used
+        * internally by vk_shader
+        */
+-      .shaderBinaryVersion = 0,
++      .shaderBinaryVersion = PAN_ARCH >= 9 ? 1 : 0,
+ 
+       /* VK_KHR_maintenance7 */
+       /* We don't implement VK_KHR_fragment_shading_rate */
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index 43bddb4..39b0077 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -112,14 +112,14 @@ panvk_lower_sysvals(nir_builder *b, nir_instr *instr, void *data)
+       break;
+    case nir_intrinsic_load_view_index:
+       assert(b->shader->info.stage != MESA_SHADER_COMPUTE);
+-      if (ctx->state->mv->view_mask == 0)
++      if (!ctx->state || !ctx->state->mv || ctx->state->mv->view_mask == 0)
+          val = nir_imm_zero(b, 1, 32);
+       else
+          val = load_sysval(b, graphics, bit_size, layer_id);
+       break;
+ #else
+    case nir_intrinsic_load_view_index:
+-      if (ctx->state->mv->view_mask == 0) {
++      if (!ctx->state || !ctx->state->mv || ctx->state->mv->view_mask == 0) {
+          val = nir_imm_zero(b, 1, 32);
+          break;
+       } else if (b->shader->info.stage == MESA_SHADER_VERTEX) {
+@@ -2328,10 +2328,15 @@ panvk_compile_shader(struct panvk_device *dev,
+       const unsigned cull_count = info->nir->info.cull_distance_array_size;
+       /* Cull distances become indicators for the fragment shader, unless a geometry shader reads
+        * them as they are. */
++      const bool next_emul_only =
++         (info->next_stage_mask & (VK_SHADER_STAGE_GEOMETRY_BIT |
++                                   VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT)) &&
++         !(info->next_stage_mask & VK_SHADER_STAGE_FRAGMENT_BIT);
+       const bool feeds_emulation =
+          inputs.vs_keep_clip_space ||
+-         (PAN_ARCH >= 9 && (info->next_stage_mask & (VK_SHADER_STAGE_GEOMETRY_BIT |
+-                                                     VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT)));
++         (PAN_ARCH >= 9 && (state ? (info->next_stage_mask & (VK_SHADER_STAGE_GEOMETRY_BIT |
++                                                              VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT))
++                                  : next_emul_only));
+       if (cull_count && !feeds_emulation) {
+          NIR_PASS(_, info->nir, nir_lower_var_copies);
+          NIR_PASS(_, info->nir, panvk_nir_lower_cull_vs, clip_count);
+@@ -2355,7 +2360,8 @@ panvk_compile_shader(struct panvk_device *dev,
+          info->nir->info.writes_memory;
+       const bool poly = !feeds_emulation &&
+                         (xfb_pt || vs_writes_mem ||
+-                         vs_may_draw_polygon_mode(&dev->vk.enabled_features, state));
++                         vs_may_draw_polygon_mode(&dev->vk.enabled_features, state) ||
++                         (state == NULL && dev->vk.enabled_extensions.EXT_shader_object));
+       static const enum panvk_vs_variant order[] = {PANVK_VS_VARIANT_POLY_REC,
+                                                     PANVK_VS_VARIANT_HW};
+ #else
+@@ -3934,7 +3940,7 @@ panvk_cmd_bind_shaders(struct vk_command_buffer *vk_cmd, uint32_t stage_count,
+ 
+    for (uint32_t i = 0; i < stage_count; i++) {
+       struct panvk_shader *shader =
+-         container_of(shaders[i], struct panvk_shader, vk);
++         shaders[i] ? container_of(shaders[i], struct panvk_shader, vk) : NULL;
+ 
+       panvk_cmd_bind_shader(cmd, stages[i], shader);
+    }
+-- 
+2.55.0
+

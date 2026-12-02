@@ -1,0 +1,407 @@
+From 2b8cee2d67e33273a62b1a7eb9cdedddd2439a79 Mon Sep 17 00:00:00 2001
+From: DavidVega707 <71233090+DavidVega707@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 15:35:51 -0600
+Subject: [PATCH 02/19] PanVK G720 mt6899 v1.0.6 (stable)
+
+---
+ src/panfrost/compiler/pan_compiler.c          |   7 +-
+ src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c  |  27 +++-
+ src/panfrost/vulkan/csf/panvk_vX_utrace.c     |  12 +-
+ src/panfrost/vulkan/panvk_cmd_pool.c          | 144 +++++++++++++++++-
+ src/panfrost/vulkan/panvk_cmd_pool.h          |   4 +
+ src/panfrost/vulkan/panvk_physical_device.c   |  14 ++
+ .../vulkan/panvk_vX_physical_device.c         |  18 ++-
+ src/util/disk_cache_os.c                      |  13 +-
+ 8 files changed, 214 insertions(+), 25 deletions(-)
+
+diff --git a/src/panfrost/compiler/pan_compiler.c b/src/panfrost/compiler/pan_compiler.c
+index fa5c49a..bd3ebab 100644
+--- a/src/panfrost/compiler/pan_compiler.c
++++ b/src/panfrost/compiler/pan_compiler.c
+@@ -357,9 +357,10 @@ pan_shader_update_info(struct pan_shader_info *info, nir_shader *s,
+ 
+    if (arch >= 9) {
+       /* Valhall hardware doesn't have a "flush FP16, preserve FP32" mode, and
+-       * we don't advertise independent FP16/FP32 denorm modes in panvk, but
+-       * it's still possible to have shaders that don't specify any denorm mode
+-       * for FP32. In that case, default to flush FP32. */
++       * panvk only reports FP32 as independent (FP16 flush-to-zero is not
++       * advertised), but it's still possible to have shaders that don't
++       * specify any denorm mode for FP32. In that case, default to flush
++       * FP32. */
+       if (info->ftz_fp16 && !info->ftz_fp32) {
+          assert(!nir_is_denorm_preserve(execution_mode, 32));
+          info->ftz_fp32 = true;
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+index 2dd32cb..39e3aa4 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+@@ -829,10 +829,33 @@ init_tiler(struct panvk_gpu_queue *queue)
+    }
+ 
+    if (pan_kmod_dev_is_kbase(dev->kmod.dev)) {
++      static uint32_t init_v, max_v;
++      if (!p_atomic_read(&max_v)) {
++         uint32_t i = MIN2(phys_dev->csf.tiler.initial_chunks, 4);
++         uint32_t m = MAX2(phys_dev->csf.tiler.max_chunks, 200);
++         const char *e = os_get_option("PANVK_KBASE_HEAP_CHUNKS");
++         if (e && e[0]) {
++            char *end;
++            unsigned long v = strtoul(e, &end, 10);
++            if (v >= 1 && v <= 1024)
++               i = v;
++            if (*end == ',') {
++               v = strtoul(end + 1, NULL, 10);
++               if (v >= 8 && v <= 4096)
++                  m = v;
++            }
++         }
++         i = MIN2(i, m);
++         p_atomic_set(&init_v, i);
++         p_atomic_set(&max_v, m);
++         mesa_logi("kbase: tiler heaps %u initial / %u max chunks of %u KiB",
++                   i, m, phys_dev->csf.tiler.chunk_size / 1024);
++      }
++
+       uint64_t first_chunk;
+       if (!pan_kmod_kbase_csf_tiler_heap_create(
+-             dev->kmod.dev, tiler_heap->chunk_size, phys_dev->csf.tiler.initial_chunks,
+-             phys_dev->csf.tiler.max_chunks, 65535, &tiler_heap->context.dev_addr,
++             dev->kmod.dev, tiler_heap->chunk_size, p_atomic_read(&init_v),
++             p_atomic_read(&max_v), 65535, &tiler_heap->context.dev_addr,
+              &first_chunk)) {
+          result = panvk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
+                                "Failed to create a tiler heap context");
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_utrace.c b/src/panfrost/vulkan/csf/panvk_vX_utrace.c
+index 4ba95d8..40bc2e0 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_utrace.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_utrace.c
+@@ -13,6 +13,7 @@
+ #include "drm-uapi/panthor_drm.h"
+ 
+ #include "genxml/cs_builder.h"
++#include "kmod/kbase_kmod.h"
+ #include "panvk_cmd_buffer.h"
+ #include "panvk_device.h"
+ 
+@@ -172,9 +173,14 @@ panvk_utrace_capture_data(struct u_trace *ut, void *cs, void *dst_buffer,
+ }
+ 
+ static uint32_t
+-get_utrace_clone_mem_size()
++get_utrace_clone_mem_size(const struct panvk_device *dev)
+ {
+-   return debug_get_num_option("PANVK_UTRACE_CLONE_MEM_SIZE", 0xa00000);
++   const struct panvk_physical_device *pdev =
++      to_panvk_physical_device(dev->vk.physical);
++   const bool small = pan_kmod_dev_is_kbase(pdev->kmod.dev) &&
++                      !os_get_option("MESA_GPU_TRACES");
++   return debug_get_num_option("PANVK_UTRACE_CLONE_MEM_SIZE",
++                               small ? 0x10000 : 0xa00000);
+ }
+ 
+ VkResult
+@@ -187,7 +193,7 @@ panvk_per_arch(utrace_context_init)(struct panvk_device *dev)
+                         panvk_utrace_capture_data, panvk_utrace_get_data,
+                         panvk_utrace_delete_flush_data);
+ 
+-   VkResult result = panvk_priv_bo_create(dev, get_utrace_clone_mem_size(), 0,
++   VkResult result = panvk_priv_bo_create(dev, get_utrace_clone_mem_size(dev), 0,
+                                           VK_SYSTEM_ALLOCATION_SCOPE_OBJECT,
+                                           &dev->utrace.copy_buf_heap_bo);
+    if (result != VK_SUCCESS) {
+diff --git a/src/panfrost/vulkan/panvk_cmd_pool.c b/src/panfrost/vulkan/panvk_cmd_pool.c
+index 9c0d4ee..4ae3f91 100644
+--- a/src/panfrost/vulkan/panvk_cmd_pool.c
++++ b/src/panfrost/vulkan/panvk_cmd_pool.c
+@@ -9,11 +9,14 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#include <stdlib.h>
++
+ #include "panvk_cmd_pool.h"
+ #include "panvk_device.h"
+ #include "panvk_entrypoints.h"
+ #include "vk_common_entrypoints.h"
+ 
++#include "util/u_debug.h"
+ #include "vk_alloc.h"
+ #include "vk_log.h"
+ 
+@@ -26,8 +29,8 @@ panvk_CreateCommandPool(VkDevice _device,
+    VK_FROM_HANDLE(panvk_device, device, _device);
+    struct panvk_cmd_pool *pool;
+ 
+-   pool = vk_alloc2(&device->vk.alloc, pAllocator, sizeof(*pool), 8,
+-                    VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++   pool = vk_zalloc2(&device->vk.alloc, pAllocator, sizeof(*pool), 8,
++                     VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+    if (pool == NULL)
+       return panvk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
+@@ -77,18 +80,147 @@ panvk_DestroyCommandPool(VkDevice _device, VkCommandPool commandPool,
+    vk_free2(&device->vk.alloc, pAllocator, pool);
+ }
+ 
++static bool
++panvk_cmd_pool_trim_enabled(void)
++{
++   static int v = -1;
++   if (v < 0) {
++      const char *e = getenv("PANVK_CMD_POOL_TRIM");
++      v = !(e && e[0] == '0');
++   }
++   return v;
++}
++
++static bool
++panvk_cmd_pool_autotrim_enabled(struct panvk_device *dev)
++{
++   static int v = -1;
++   if (v < 0)
++      v = debug_get_bool_option("PANVK_CMD_POOL_AUTOTRIM", true);
++   const struct panvk_physical_device *pdev =
++      to_panvk_physical_device(dev->vk.physical);
++   return v && pan_arch(pdev->kmod.dev->props.gpu_id) >= 10;
++}
++
++static unsigned
++panvk_cmd_pool_autotrim_window(void)
++{
++   static int v = -1;
++   if (v < 0)
++      v = MAX2((int)debug_get_num_option("PANVK_CMD_POOL_AUTOTRIM_WINDOW", 64),
++               0);
++   return v;
++}
++
++static void
++panvk_cmd_pool_release_free_bos(struct panvk_cmd_pool *pool)
++{
++   panvk_bo_pool_cleanup(&pool->cs_bo_pool);
++   panvk_bo_pool_cleanup(&pool->desc_bo_pool);
++   panvk_bo_pool_cleanup(&pool->varying_bo_pool);
++   panvk_bo_pool_cleanup(&pool->varying_big_bo_pool);
++   panvk_bo_pool_cleanup(&pool->tls_bo_pool);
++   panvk_bo_pool_cleanup(&pool->tls_big_bo_pool);
++
++   list_for_each_entry_safe(struct panvk_cmd_pool_obj, obj, &pool->push_sets,
++                            node) {
++      list_del(&obj->node);
++      vk_free(&pool->vk.alloc, obj);
++   }
++}
++
++#define PANVK_CMD_POOL_BO_POOLS 6
++
++static void
++panvk_cmd_pool_bo_pools(struct panvk_cmd_pool *pool,
++                        struct panvk_bo_pool *out[PANVK_CMD_POOL_BO_POOLS])
++{
++   out[0] = &pool->cs_bo_pool;
++   out[1] = &pool->desc_bo_pool;
++   out[2] = &pool->varying_bo_pool;
++   out[3] = &pool->varying_big_bo_pool;
++   out[4] = &pool->tls_bo_pool;
++   out[5] = &pool->tls_big_bo_pool;
++}
++
++static void
++panvk_bo_pool_trim_to(struct panvk_bo_pool *bo_pool, unsigned have,
++                      unsigned keep)
++{
++   while (have > keep && !list_is_empty(&bo_pool->free_bos)) {
++      struct panvk_priv_bo *bo =
++         list_last_entry(&bo_pool->free_bos, struct panvk_priv_bo, node);
++      list_del(&bo->node);
++      panvk_priv_bo_unref(bo);
++      have--;
++   }
++}
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ panvk_ResetCommandPool(VkDevice _device, VkCommandPool commandPool,
+                        VkCommandPoolResetFlags flags)
+ {
+    VK_FROM_HANDLE(panvk_cmd_pool, pool, commandPool);
++   VK_FROM_HANDLE(panvk_device, device, _device);
+ 
+    const bool release_resources =
+       (flags & VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT) != 0;
+-   if (release_resources) {
+-      panvk_bo_pool_cleanup(&pool->tls_big_bo_pool);
+-      panvk_bo_pool_cleanup(&pool->varying_big_bo_pool);
++
++   if (!panvk_cmd_pool_trim_enabled()) {
++      if (release_resources) {
++         panvk_bo_pool_cleanup(&pool->tls_big_bo_pool);
++         panvk_bo_pool_cleanup(&pool->varying_big_bo_pool);
++      }
++      return vk_common_ResetCommandPool(_device, commandPool, flags);
++   }
++
++   struct panvk_bo_pool *bo_pools[PANVK_CMD_POOL_BO_POOLS];
++   unsigned before[PANVK_CMD_POOL_BO_POOLS] = {0};
++   const bool autotrim =
++      !release_resources && panvk_cmd_pool_autotrim_enabled(device);
++   if (autotrim) {
++      panvk_cmd_pool_bo_pools(pool, bo_pools);
++      for (unsigned i = 0; i < PANVK_CMD_POOL_BO_POOLS; i++)
++         before[i] = list_length(&bo_pools[i]->free_bos);
++   }
++
++   VkResult result = vk_common_ResetCommandPool(_device, commandPool, flags);
++
++   if (result == VK_SUCCESS && release_resources)
++      panvk_cmd_pool_release_free_bos(pool);
++
++   if (result == VK_SUCCESS && autotrim) {
++      const unsigned window = panvk_cmd_pool_autotrim_window();
++      for (unsigned i = 0; i < PANVK_CMD_POOL_BO_POOLS; i++) {
++         const unsigned after = list_length(&bo_pools[i]->free_bos);
++         const unsigned used = after > before[i] ? after - before[i] : 0;
++         unsigned base = used;
++         if (window) {
++            pool->autotrim.cur[i] = MAX2(pool->autotrim.cur[i], used);
++            base = MAX2(pool->autotrim.cur[i], pool->autotrim.prev[i]);
++         }
++         panvk_bo_pool_trim_to(bo_pools[i], after, base + MAX2(base / 4, 2));
++      }
++      if (window && ++pool->autotrim.resets >= window) {
++         pool->autotrim.resets = 0;
++         for (unsigned i = 0; i < PANVK_CMD_POOL_BO_POOLS; i++) {
++            pool->autotrim.prev[i] = pool->autotrim.cur[i];
++            pool->autotrim.cur[i] = 0;
++         }
++      }
+    }
+ 
+-   return vk_common_ResetCommandPool(_device, commandPool, flags);
++   return result;
++}
++
++VKAPI_ATTR void VKAPI_CALL
++panvk_TrimCommandPool(VkDevice _device, VkCommandPool commandPool,
++                      VkCommandPoolTrimFlags flags)
++{
++   VK_FROM_HANDLE(panvk_cmd_pool, pool, commandPool);
++
++   vk_common_TrimCommandPool(_device, commandPool, flags);
++
++   if (panvk_cmd_pool_trim_enabled())
++      panvk_cmd_pool_release_free_bos(pool);
+ }
+diff --git a/src/panfrost/vulkan/panvk_cmd_pool.h b/src/panfrost/vulkan/panvk_cmd_pool.h
+index 765f0fc..0c95b2d 100644
+--- a/src/panfrost/vulkan/panvk_cmd_pool.h
++++ b/src/panfrost/vulkan/panvk_cmd_pool.h
+@@ -21,6 +21,10 @@ struct panvk_cmd_pool {
+    struct panvk_bo_pool tls_bo_pool;
+    struct panvk_bo_pool tls_big_bo_pool;
+    struct list_head push_sets;
++   struct {
++      uint32_t cur[6], prev[6];
++      uint32_t resets;
++   } autotrim;
+ };
+ 
+ VK_DEFINE_NONDISP_HANDLE_CASTS(panvk_cmd_pool, vk.base, VkCommandPool,
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index 779f115..e73a493 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -811,6 +811,20 @@ panvk_GetPhysicalDeviceMemoryProperties2(
+          p->heapBudget[0] = vk_physical_device_heap_budget_from_system(
+             &physical_device->vk, 0.9f, heap_size, used);
+ 
++         static int64_t headroom_mb = -1;
++         if (p_atomic_read(&headroom_mb) < 0) {
++            p_atomic_set(&headroom_mb,
++                         MAX2(debug_get_num_option(
++                                 "PANVK_MEM_BUDGET_HEADROOM_MB", 0), 0));
++         }
++         if (p_atomic_read(&headroom_mb) > 0) {
++            const uint64_t floor =
++               MIN2(heap_size, p->heapUsage[0] +
++                                  (uint64_t)p_atomic_read(&headroom_mb) *
++                                     1024 * 1024);
++            p->heapBudget[0] = MAX2(p->heapBudget[0], floor);
++         }
++
+          /* From the Vulkan 1.3.278 spec:
+           *
+           *    "The heapBudget and heapUsage values must be zero for array
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index 43be565..bbda019 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -1028,7 +1028,11 @@ panvk_per_arch(get_physical_device_properties)(
+       .maxFragmentInputComponents = 128,
+       /* 8 render targets. */
+       .maxFragmentOutputAttachments = MAX_RTS,
+-      .maxFragmentDualSrcAttachments = max_cbuf_atts,
++      /* Only render target 0 is validated for dual-source blending: the
++       * compiler keeps one SRC1 type per shader (blend_src1_type, asserted
++       * to be set once) and the blend shader is built from that single type
++       * for every render target. Gallium panfrost reports 1 as well. */
++      .maxFragmentDualSrcAttachments = 1,
+       /* 8 render targets, 2^12 storage buffers and 2^8 storage images (see
+        * above).
+        */
+@@ -1169,8 +1173,14 @@ panvk_per_arch(get_physical_device_properties)(
+       /* VK_KHR_driver_properties */
+       .driverID = VK_DRIVER_ID_MESA_PANVK,
+       .conformanceVersion = get_conformance_version(),
++      /* Valhall has one 2-bit flush-to-zero mode per shader (Preserve, DX11
++       * = FP32 flushed and FP16 preserved, Always = both flushed) and no
++       * per-instruction override, so only FP32 can differ from the 16/64-bit
++       * types, and "flush FP16, preserve FP32" does not exist.
++       * shaderDenormFlushToZeroFloat16/64 are therefore not reported.
++       */
+       .denormBehaviorIndependence =
+-         PAN_ARCH >= 9 ? VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE
++         PAN_ARCH >= 9 ? VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_32_BIT_ONLY
+                        : VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL,
+       .roundingModeIndependence = VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL,
+       .shaderSignedZeroInfNanPreserveFloat16 = true,
+@@ -1179,9 +1189,9 @@ panvk_per_arch(get_physical_device_properties)(
+       .shaderDenormPreserveFloat16 = true,
+       .shaderDenormPreserveFloat32 = true,
+       .shaderDenormPreserveFloat64 = true,
+-      .shaderDenormFlushToZeroFloat16 = true,
++      .shaderDenormFlushToZeroFloat16 = PAN_ARCH < 9,
+       .shaderDenormFlushToZeroFloat32 = true,
+-      .shaderDenormFlushToZeroFloat64 = true,
++      .shaderDenormFlushToZeroFloat64 = PAN_ARCH < 9,
+       .shaderRoundingModeRTEFloat16 = true,
+       .shaderRoundingModeRTEFloat32 = true,
+       .shaderRoundingModeRTEFloat64 = false,
+diff --git a/src/util/disk_cache_os.c b/src/util/disk_cache_os.c
+index 34e4b88..55b1911 100644
+--- a/src/util/disk_cache_os.c
++++ b/src/util/disk_cache_os.c
+@@ -1103,14 +1103,13 @@ disk_cache_enabled()
+       return false;
+ 
+    /* At user request, disable shader cache entirely.
+-    * Disk cache is not enabled by default for android, for most
+-    * applications the EGL layer uses EGL_ANDROID_blob_cache to manage
+-    * the cache itself, however those that wish to use the cache directly
+-    * can set `mesa.shader.cache.disable=false` property.
+-    * Don't forget to also set the shader cache path to something readable
+-    * and writable by the application via `mesa.shader.cache.dir`.
++    * Upstream disables the disk cache by default on Android because the EGL
++    * layer manages its own blob cache. This build is a Vulkan-only driver
++    * that mostly runs under Wine/DXVK, where nothing else caches shaders:
++    * keep it on. Without a writable $MESA_SHADER_CACHE_DIR, $XDG_CACHE_HOME
++    * or $HOME/.cache the path init fails and the cache stays inert.
+     */
+-#if defined(SHADER_CACHE_DISABLE_BY_DEFAULT) || DETECT_OS_ANDROID
++#if defined(SHADER_CACHE_DISABLE_BY_DEFAULT)
+    bool disable_by_default = true;
+ #else
+    bool disable_by_default = false;
+-- 
+2.55.0
+

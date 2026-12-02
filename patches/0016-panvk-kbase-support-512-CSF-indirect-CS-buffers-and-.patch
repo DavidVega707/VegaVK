@@ -1,0 +1,278 @@
+From 8bac793a83178eabad97ce99d7c02ee85a36a7f8 Mon Sep 17 00:00:00 2001
+From: DavidVega707 <71233090+DavidVega707@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 22:38:44 -0600
+Subject: [PATCH 16/19] panvk/kbase: support >512 CSF indirect CS buffers and
+ dynamic submit array
+
+---
+ src/panfrost/lib/kmod/kbase_kmod.c           | 149 +++++++++++++++++--
+ src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c |  15 +-
+ 2 files changed, 149 insertions(+), 15 deletions(-)
+
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+index 74ac1a6..2871ffa 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -2334,8 +2334,10 @@ struct kbase_ioctl_cs_tiler_heap_term {
+ #define CS_OP_SYNC_ADD64    51u
+ #define CS_OP_SYNC_WAIT64   53u
+ 
+-#define KBASE_CSF_RING_SIZE (64 * 1024)
+-#define KBASE_CSF_MAX_SUBS  256
++#define KBASE_CSF_RING_SIZE          (64 * 1024)
++#define KBASE_CSF_INDIRECT_THRESHOLD 512
++#define KBASE_CSF_INDIRECT_SLICE     1024
++#define KBASE_CSF_MAX_SUBS           256
+ 
+ struct kbase_csf_ring {
+    uint64_t va;
+@@ -2351,6 +2353,8 @@ struct kbase_csf_sub {
+    uint64_t seq;
+    uint32_t mask;
+    uint64_t target[PAN_KMOD_KBASE_CSF_MAX_QUEUES];
++   void *indirect_cpu;
++   size_t indirect_size;
+    pan_kmod_kbase_done_cb done;
+    void *data;
+ };
+@@ -2666,6 +2670,8 @@ kbase_csf_thread(void *arg)
+       pthread_mutex_unlock(&c->lock);
+ 
+       for (unsigned i = 0; i < n; i++) {
++         if (fin[i].indirect_cpu)
++            munmap(fin[i].indirect_cpu, fin[i].indirect_size);
+          if (fin[i].done)
+             fin[i].done(fin[i].data, fin_ok[i]);
+       }
+@@ -2829,6 +2835,11 @@ pan_kmod_kbase_csf_group_destroy(struct pan_kmod_kbase_csf_group *g)
+ 
+    pthread_mutex_lock(&c->lock);
+    list_del(&g->link);
++   for (unsigned i = 0; i < g->nr_subs; i++) {
++      struct kbase_csf_sub *s = &g->subs[(g->first_sub + i) % KBASE_CSF_MAX_SUBS];
++      if (s->indirect_cpu)
++         munmap(s->indirect_cpu, s->indirect_size);
++   }
+    pthread_mutex_unlock(&c->lock);
+ 
+    struct kbase_ioctl_cs_queue_group_term t = {.group_handle = g->handle};
+@@ -2984,13 +2995,103 @@ pan_kmod_kbase_csf_submit(struct pan_kmod_kbase_csf_group *g,
+    if (faulted || !mask)
+       return 0;
+ 
++   /* Count calls per queue so large batches (e.g. 4096+ command buffers in one
++    * submit) move into an indirect CS buffer instead of overflowing the 64 KiB
++    * ring or stalling cross-queue waits mid-submit. */
++   unsigned q_calls[PAN_KMOD_KBASE_CSF_MAX_QUEUES] = {0};
++   for (unsigned i = 0; i < nr_calls; i++) {
++      if (!calls[i].size)
++         continue;
++      if (calls[i].queue >= g->nr_queues)
++         return 0;
++      q_calls[calls[i].queue]++;
++   }
++
++   struct {
++      uint64_t va;
++      uint64_t *cpu;
++      size_t offset_bytes;
++      size_t pos_words;
++      unsigned calls_per_slice;
++      unsigned nr_slices;
++   } q_ind[PAN_KMOD_KBASE_CSF_MAX_QUEUES] = {0};
++   size_t ind_total = 0;
++   for (unsigned q = 0; q < g->nr_queues; q++) {
++      if (q_calls[q] > KBASE_CSF_INDIRECT_THRESHOLD) {
++         if ((uint64_t)q_calls[q] * 3 * 8 > UINT32_MAX)
++            return 0;
++         q_ind[q].offset_bytes = ind_total;
++         q_ind[q].calls_per_slice =
++            q_calls[q] > KBASE_CSF_INDIRECT_THRESHOLD * KBASE_CSF_INDIRECT_SLICE
++               ? DIV_ROUND_UP(q_calls[q], KBASE_CSF_INDIRECT_THRESHOLD)
++               : KBASE_CSF_INDIRECT_SLICE;
++         q_ind[q].nr_slices = DIV_ROUND_UP(q_calls[q], q_ind[q].calls_per_slice);
++         ind_total += ALIGN_POT((size_t)q_calls[q] * 3 * 8, 64);
++      }
++   }
++
++   void *ind_cpu = NULL;
++   uint64_t ind_va = 0;
++   size_t ind_alloc_size = 0;
++   if (ind_total) {
++      ind_alloc_size = ALIGN_POT(ind_total, 4096);
++      ind_cpu = kbase_csf_alloc(kdev, ind_alloc_size,
++                                0xfull | BASE_MEM_SAME_VA | BASE_MEM_UNCACHED_GPU,
++                                &ind_va);
++      if (!ind_cpu)
++         return 0;
++      for (unsigned q = 0; q < g->nr_queues; q++) {
++         if (!q_ind[q].nr_slices)
++            continue;
++         q_ind[q].va = ind_va + q_ind[q].offset_bytes;
++         q_ind[q].cpu = (uint64_t *)((uint8_t *)ind_cpu + q_ind[q].offset_bytes);
++      }
++   }
++
++   /* Reserve the entire submission's ring space upfront on every active queue
++    * so we never partially emit a submission or kick one queue before its peers. */
++   const unsigned wait_bytes =
++      wait_mask ? util_bitcount(wait_mask) * 3 * 8 : 0;
++   u_foreach_bit(q, mask) {
++      unsigned prior_bytes = 0;
++      if (prior_waits) {
++         const uint32_t ws = prior_waits[q] & BITFIELD_MASK(g->nr_queues);
++         u_foreach_bit(w, ws) {
++            if (g->ring[w].signals)
++               prior_bytes += 3 * 8;
++         }
++      }
++      const unsigned call_bytes =
++         (q_ind[q].cpu ? q_ind[q].nr_slices : q_calls[q]) * 3 * 8;
++      const unsigned need = wait_bytes + prior_bytes + 3 * 8 + call_bytes + 16 * 8;
++      if (!kbase_csf_ring_reserve(g, &g->ring[q], need)) {
++         if (ind_cpu)
++            munmap(ind_cpu, ind_alloc_size);
++         return 0;
++      }
++   }
++
++   /* Populate indirect CS buffers before writing to the rings. */
++   if (ind_cpu) {
++      for (unsigned i = 0; i < nr_calls; i++) {
++         if (!calls[i].size)
++            continue;
++         const unsigned q = calls[i].queue;
++         if (!q_ind[q].cpu)
++            continue;
++         uint64_t *ins = q_ind[q].cpu + q_ind[q].pos_words;
++         ins[0] = cs_ins(CS_OP_MOVE48, (A << 48) | calls[i].addr);
++         ins[1] = cs_ins(CS_OP_MOVE32, (V << 48) | calls[i].size);
++         ins[2] = cs_ins(CS_OP_CALL, (A << 40) | (V << 32));
++         q_ind[q].pos_words += 3;
++      }
++   }
++
+    /* Same-group semaphore waits, on the GPU: each queue of this submission first waits until
+     * every queue of the waited one has signaled. */
+    if (wait_mask) {
+       u_foreach_bit(q, mask) {
+          struct kbase_csf_ring *r = &g->ring[q];
+-         if (!kbase_csf_ring_reserve(g, r, 3 * 8 * PAN_KMOD_KBASE_CSF_MAX_QUEUES))
+-            return 0;
+          u_foreach_bit(w, wait_mask)
+             kbase_csf_emit_seq_wait(r, g, w, wait_target[w], A, V);
+       }
+@@ -3003,8 +3104,6 @@ pan_kmod_kbase_csf_submit(struct pan_kmod_kbase_csf_group *g,
+          if (!ws)
+             continue;
+          struct kbase_csf_ring *r = &g->ring[q];
+-         if (!kbase_csf_ring_reserve(g, r, 3 * 8 * PAN_KMOD_KBASE_CSF_MAX_QUEUES))
+-            return 0;
+          u_foreach_bit(w, ws) {
+             if (g->ring[w].signals)
+                kbase_csf_emit_seq_wait(r, g, w, g->ring[w].signals, A, V);
+@@ -3017,8 +3116,6 @@ pan_kmod_kbase_csf_submit(struct pan_kmod_kbase_csf_group *g,
+     * first CALL rather than before every CALL. */
+    u_foreach_bit(q, mask) {
+       struct kbase_csf_ring *r = &g->ring[q];
+-      if (!kbase_csf_ring_reserve(g, r, 3 * 8))
+-         return 0;
+       kbase_csf_emit(r, cs_ins(CS_OP_MOVE32, V << 48));
+       kbase_csf_emit(r, cs_ins(CS_OP_FLUSH_CACHE2,
+                                (V << 40) | (2u << 8) | (3u << 4) | 3u)); /* clean+inv, slot 0 */
+@@ -3028,22 +3125,46 @@ pan_kmod_kbase_csf_submit(struct pan_kmod_kbase_csf_group *g,
+    for (unsigned i = 0; i < nr_calls; i++) {
+       if (!calls[i].size)
+          continue;
+-      struct kbase_csf_ring *r = &g->ring[calls[i].queue];
+-      if (!kbase_csf_ring_reserve(g, r, 3 * 8))
+-         return 0;
++      const unsigned q = calls[i].queue;
++      if (q_ind[q].cpu)
++         continue;
++      struct kbase_csf_ring *r = &g->ring[q];
+       kbase_csf_emit(r, cs_ins(CS_OP_MOVE48, (A << 48) | calls[i].addr));
+       kbase_csf_emit(r, cs_ins(CS_OP_MOVE32, (V << 48) | calls[i].size));
+       kbase_csf_emit(r, cs_ins(CS_OP_CALL, (A << 40) | (V << 32)));
+    }
+ 
+-   struct kbase_csf_sub sub = {.mask = mask, .done = done, .data = data};
++   if (ind_cpu) {
++      for (unsigned q = 0; q < g->nr_queues; q++) {
++         if (!q_ind[q].cpu)
++            continue;
++         struct kbase_csf_ring *r = &g->ring[q];
++         unsigned rem = q_calls[q];
++         uint64_t slice_va = q_ind[q].va;
++         while (rem) {
++            const unsigned chunk = MIN2(rem, q_ind[q].calls_per_slice);
++            const uint32_t chunk_bytes = chunk * 3 * 8;
++            kbase_csf_emit(r, cs_ins(CS_OP_MOVE48, (A << 48) | slice_va));
++            kbase_csf_emit(r, cs_ins(CS_OP_MOVE32, (V << 48) | chunk_bytes));
++            kbase_csf_emit(r, cs_ins(CS_OP_CALL, (A << 40) | (V << 32)));
++            slice_va += chunk_bytes;
++            rem -= chunk;
++         }
++      }
++   }
++
++   struct kbase_csf_sub sub = {
++      .mask = mask,
++      .indirect_cpu = ind_cpu,
++      .indirect_size = ind_alloc_size,
++      .done = done,
++      .data = data,
++   };
+    u_foreach_bit(q, mask) {
+       struct kbase_csf_ring *r = &g->ring[q];
+       /* After a fault the firmware skips everything up to the next ERROR_BARRIER, so a signal
+        * before it never lands and the submission would never complete (measured: CS_EXTRACT at
+        * CS_INSERT, the seqno one short). The barrier goes before the signal. */
+-      if (!kbase_csf_ring_reserve(g, r, 16 * 8))
+-         return 0;
+       kbase_csf_emit(r, cs_ins(CS_OP_MOVE32, V << 48));
+       kbase_csf_emit(r, cs_ins(CS_OP_FLUSH_CACHE2,
+                                (V << 40) | (0xffffull << 16) | (1u << 4) | 1u)); /* clean */
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+index 39e3aa4..d270a9d 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+@@ -1604,7 +1604,16 @@ panvk_queue_submit_kbase(struct panvk_gpu_queue *queue, struct vk_queue_submit *
+    struct panvk_cmd_buffer *refresh =
+       vk_submit->command_buffer_count ? panvk_per_arch(bc_emu_refresh_begin)(dev) : NULL;
+    const uint32_t nr_cmdbufs = vk_submit->command_buffer_count + (refresh ? 1 : 0);
+-   struct panvk_cmd_buffer *cmdbufs[nr_cmdbufs ? nr_cmdbufs : 1];
++   struct panvk_cmd_buffer *stack_cmdbufs[64];
++   struct panvk_cmd_buffer **cmdbufs = stack_cmdbufs;
++   if (nr_cmdbufs > ARRAY_SIZE(stack_cmdbufs)) {
++      cmdbufs = malloc(nr_cmdbufs * sizeof(*cmdbufs));
++      if (!cmdbufs) {
++         if (refresh)
++            panvk_per_arch(bc_emu_refresh_end)(dev, refresh, NULL, 0);
++         return vk_queue_set_lost(&queue->vk, "out of memory submitting");
++      }
++   }
+    if (refresh)
+       cmdbufs[0] = refresh;
+    for (uint32_t i = 0; i < vk_submit->command_buffer_count; i++)
+@@ -1618,6 +1627,8 @@ panvk_queue_submit_kbase(struct panvk_gpu_queue *queue, struct vk_queue_submit *
+    if (!calls || !d) {
+       free(calls);
+       free(d);
++      if (cmdbufs != stack_cmdbufs)
++         free(cmdbufs);
+       if (refresh)
+          panvk_per_arch(bc_emu_refresh_end)(dev, refresh, NULL, 0);
+       return vk_queue_set_lost(&queue->vk, "out of memory submitting");
+@@ -1675,6 +1686,8 @@ panvk_queue_submit_kbase(struct panvk_gpu_queue *queue, struct vk_queue_submit *
+                                 BITFIELD_MASK(PANVK_SUBQUEUE_COUNT), wait_seq, prior_waits,
+                                 panvk_kbase_csf_done, d);
+    free(calls);
++   if (cmdbufs != stack_cmdbufs)
++      free(cmdbufs);
+    if (refresh)
+       panvk_per_arch(bc_emu_refresh_end)(dev, refresh, queue->kbase_group, seq);
+    if (!seq) {
+-- 
+2.55.0
+

@@ -1,0 +1,181 @@
+From 0e64839bf219c6eba3cb2db31de051b07a4222a2 Mon Sep 17 00:00:00 2001
+From: DavidVega707 <71233090+DavidVega707@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 19:40:31 -0600
+Subject: [PATCH 18/19] panvk/csf: implement inheritedQueries (occlusion +
+ pipelineStatistics)
+
+---
+ src/panfrost/vulkan/csf/panvk_cmd_buffer.h    |  4 ++
+ src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c | 45 +++++++++++++++++--
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c   | 13 ++++--
+ src/panfrost/vulkan/panvk_cmd_query.h         |  1 +
+ .../vulkan/panvk_vX_physical_device.c         |  2 +-
+ 5 files changed, 58 insertions(+), 7 deletions(-)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_cmd_buffer.h b/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
+index 315b940..cdebfcc 100644
+--- a/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
++++ b/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
+@@ -203,6 +203,8 @@ struct panvk_cs_subqueue_context {
+     * secondaries at each draw/dispatch.
+     */
+    uint32_t cond_render_flag;
++   /* 64-bit dummy sink for inherited occlusion queries when no query is active. */
++   uint64_t dummy_oq;
+ } __attribute__((aligned(64)));
+ 
+ struct panvk_cache_flush_info {
+@@ -866,6 +868,8 @@ void panvk_per_arch(add_cs_deps)(
+ VkResult panvk_per_arch(cmd_prepare_exec_cmd_for_draws)(
+    struct panvk_cmd_buffer *primary, struct panvk_cmd_buffer *secondary);
+ 
++VkResult panvk_per_arch(cmd_prepare_oq)(struct panvk_cmd_buffer *cmdbuf);
++
+ void panvk_per_arch(cmd_inherit_render_state)(
+    struct panvk_cmd_buffer *cmdbuf, const VkCommandBufferBeginInfo *pBeginInfo);
+ 
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
+index 8dd4335..41574ec 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
+@@ -1138,14 +1138,24 @@ panvk_per_arch(BeginCommandBuffer)(VkCommandBuffer commandBuffer,
+    panvk_per_arch(cmd_inherit_render_state)(cmdbuf, pBeginInfo);
+    panvk_per_arch(cmd_inherit_desc_heaps)(cmdbuf, pBeginInfo);
+ 
+-   if (cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY) {
++   if (cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY &&
++       pBeginInfo->pInheritanceInfo) {
++      const VkCommandBufferInheritanceInfo *inh = pBeginInfo->pInheritanceInfo;
+       const VkCommandBufferInheritanceConditionalRenderingInfoEXT *cond_info =
+          vk_find_struct_const(
+-            pBeginInfo->pInheritanceInfo->pNext,
++            inh->pNext,
+             COMMAND_BUFFER_INHERITANCE_CONDITIONAL_RENDERING_INFO_EXT);
+ 
+       if (cond_info && cond_info->conditionalRenderingEnable)
+          cmdbuf->state.cond_render.inherited = true;
++
++      if (inh->occlusionQueryEnable) {
++         cmdbuf->state.gfx.occlusion_query.inherited = true;
++         cmdbuf->state.gfx.occlusion_query.mode = MALI_OCCLUSION_MODE_COUNTER;
++      }
++
++      if (inh->pipelineStatistics)
++         cmdbuf->state.gfx.stats.active = true;
+    }
+ 
+    for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++)
+@@ -1168,8 +1178,12 @@ panvk_cmd_invalidate_state(struct panvk_cmd_buffer *cmdbuf)
+     * We need to reset everything EXCEPT the render pass state.
+     */
+    struct panvk_rendering_state render_save = cmdbuf->state.gfx.render;
++   struct panvk_pipeline_stats_state stats_save = cmdbuf->state.gfx.stats;
++   struct panvk_occlusion_query_state oq_save = cmdbuf->state.gfx.occlusion_query;
+    memset(&cmdbuf->state.gfx, 0, sizeof(cmdbuf->state.gfx));
+    cmdbuf->state.gfx.render = render_save;
++   cmdbuf->state.gfx.stats = stats_save;
++   cmdbuf->state.gfx.occlusion_query = oq_save;
+ 
+    vk_dynamic_graphics_state_dirty_all(&cmdbuf->vk.dynamic_graphics_state);
+    gfx_state_set_all_dirty(cmdbuf);
+@@ -1210,6 +1224,30 @@ panvk_per_arch(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
+               secondary->state.tls.info.tls.size);
+       panvk_per_arch(cmd_prepare_exec_cmd_for_draws)(primary, secondary);
+ 
++      if (secondary->state.gfx.occlusion_query.inherited) {
++         if (primary->state.gfx.occlusion_query.mode !=
++             MALI_OCCLUSION_MODE_DISABLED) {
++            VkResult result = panvk_per_arch(cmd_prepare_oq)(primary);
++            if (result != VK_SUCCESS) {
++               vk_command_buffer_set_error(&primary->vk, result);
++               break;
++            }
++         } else if (!primary->state.gfx.occlusion_query.inherited) {
++            struct cs_builder *vt_b =
++               panvk_get_cs_builder(primary, PANVK_SUBQUEUE_VERTEX_TILER);
++            cs_add_imm64(vt_b, cs_sr_reg64(vt_b, IDVS, OQ),
++                         cs_subqueue_ctx_reg(vt_b),
++                         offsetof(struct panvk_cs_subqueue_context, dummy_oq));
++            primary->state.gfx.render.oq.last = 0;
++         }
++      }
++
++      if (primary->state.gfx.stats.active) {
++         for (uint32_t s = 0; s < PANVK_PIPELINE_STAT_COUNT; s++)
++            primary->state.gfx.stats.counts[s] +=
++               secondary->state.gfx.stats.counts[s];
++      }
++
+       /* Write the conditional rendering flag into the subqueue context
+        * for inherited secondaries. The secondary's draws load from this
+        * field and skip when it is zero.
+@@ -1288,7 +1326,8 @@ panvk_per_arch(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
+       /* Inherit the occlusion query state so that if the secondary contains
+        * begin/end, but the renderpass ends in the primary, the primary can
+        * correctly detect that an oq has ended in EndRendering. */
+-      primary->state.gfx.render.oq = secondary->state.gfx.render.oq;
++      if (!secondary->state.gfx.occlusion_query.inherited)
++         primary->state.gfx.render.oq = secondary->state.gfx.render.oq;
+ 
+       /* If the render context we passed to the secondary command buffer got
+        * invalidated, reset the FB/tiler descs and treat things as if we
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index 7bdd834..0fd7708 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -2459,10 +2459,11 @@ wrap_prev_oq(struct panvk_cmd_buffer *cmdbuf)
+    return VK_SUCCESS;
+ }
+ 
+-static VkResult
+-prepare_oq(struct panvk_cmd_buffer *cmdbuf)
++VkResult
++panvk_per_arch(cmd_prepare_oq)(struct panvk_cmd_buffer *cmdbuf)
+ {
+-   if (!gfx_state_dirty(cmdbuf, OQ) ||
++   if (cmdbuf->state.gfx.occlusion_query.inherited ||
++       !gfx_state_dirty(cmdbuf, OQ) ||
+        cmdbuf->state.gfx.occlusion_query.mode == MALI_OCCLUSION_MODE_DISABLED ||
+        cmdbuf->state.gfx.occlusion_query.syncobj ==
+           cmdbuf->state.gfx.render.oq.last)
+@@ -2482,6 +2483,12 @@ prepare_oq(struct panvk_cmd_buffer *cmdbuf)
+    return VK_SUCCESS;
+ }
+ 
++static VkResult
++prepare_oq(struct panvk_cmd_buffer *cmdbuf)
++{
++   return panvk_per_arch(cmd_prepare_oq)(cmdbuf);
++}
++
+ struct panvk_dcd_flags {
+    struct mali_dcd_flags_0_packed flags_0;
+    struct mali_dcd_flags_1_packed flags_1;
+diff --git a/src/panfrost/vulkan/panvk_cmd_query.h b/src/panfrost/vulkan/panvk_cmd_query.h
+index 8145449..252e52d 100644
+--- a/src/panfrost/vulkan/panvk_cmd_query.h
++++ b/src/panfrost/vulkan/panvk_cmd_query.h
+@@ -15,6 +15,7 @@
+ struct panvk_occlusion_query_state {
+ #if PAN_ARCH >= 10
+    uint64_t syncobj;
++   bool inherited;
+ #endif
+    uint64_t ptr;
+    enum mali_occlusion_mode mode;
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index 079695c..3a03eef 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -411,7 +411,7 @@ panvk_per_arch(get_physical_device_features)(
+       .sparseResidency16Samples = false,
+       .sparseResidencyAliased = false, /* https://gitlab.freedesktop.org/panfrost/mesa/-/issues/237 */
+       .variableMultisampleRate = PAN_ARCH >= 10,
+-      .inheritedQueries = false,
++      .inheritedQueries = PAN_ARCH >= 10,
+ 
+       /* Vulkan 1.1 */
+       .storageBuffer16BitAccess = true,
+-- 
+2.55.0
+

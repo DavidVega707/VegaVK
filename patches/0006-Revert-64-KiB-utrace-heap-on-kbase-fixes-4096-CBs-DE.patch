@@ -1,0 +1,31 @@
+From 38e3b03323f2e6bd9d9b8bdc7762e1a413964de9 Mon Sep 17 00:00:00 2001
+From: DavidVega707 <71233090+DavidVega707@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 15:59:18 -0600
+Subject: [PATCH 06/19] Revert 64 KiB utrace heap on kbase (fixes 4096 CBs
+ DEVICE_LOST)
+
+---
+ src/panfrost/vulkan/csf/panvk_vX_utrace.c | 7 +------
+ 1 file changed, 1 insertion(+), 6 deletions(-)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_utrace.c b/src/panfrost/vulkan/csf/panvk_vX_utrace.c
+index 40bc2e0..72e402f 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_utrace.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_utrace.c
+@@ -175,12 +175,7 @@ panvk_utrace_capture_data(struct u_trace *ut, void *cs, void *dst_buffer,
+ static uint32_t
+ get_utrace_clone_mem_size(const struct panvk_device *dev)
+ {
+-   const struct panvk_physical_device *pdev =
+-      to_panvk_physical_device(dev->vk.physical);
+-   const bool small = pan_kmod_dev_is_kbase(pdev->kmod.dev) &&
+-                      !os_get_option("MESA_GPU_TRACES");
+-   return debug_get_num_option("PANVK_UTRACE_CLONE_MEM_SIZE",
+-                               small ? 0x10000 : 0xa00000);
++   return debug_get_num_option("PANVK_UTRACE_CLONE_MEM_SIZE", 0xa00000);
+ }
+ 
+ VkResult
+-- 
+2.55.0
+

@@ -1,0 +1,26 @@
+From 06ec7575f94d94550df78dcb73dfd34695660e25 Mon Sep 17 00:00:00 2001
+From: DavidVega707 <71233090+DavidVega707@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 01:07:01 -0600
+Subject: [PATCH 09/19] panvk: enable
+ extendedDynamicState3DepthClipNegativeOneToOne
+
+---
+ src/panfrost/vulkan/panvk_vX_physical_device.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index 5e48adf..e3116fa 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -605,7 +605,7 @@ panvk_per_arch(get_physical_device_features)(
+       .extendedDynamicState3ProvokingVertexMode = false,
+       .extendedDynamicState3LineRasterizationMode = true,
+       .extendedDynamicState3LineStippleEnable = false,
+-      .extendedDynamicState3DepthClipNegativeOneToOne = false,
++      .extendedDynamicState3DepthClipNegativeOneToOne = true,
+       .extendedDynamicState3ViewportWScalingEnable = false,
+       .extendedDynamicState3ViewportSwizzle = false,
+       .extendedDynamicState3CoverageToColorEnable = false,
+-- 
+2.55.0
+

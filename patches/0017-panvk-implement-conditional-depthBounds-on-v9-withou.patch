@@ -1,0 +1,517 @@
+From 320bbf3a5f01706bfbabba80bb95e867c3cb02f6 Mon Sep 17 00:00:00 2001
+From: DavidVega707 <71233090+DavidVega707@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 22:55:14 -0600
+Subject: [PATCH 17/19] panvk: implement conditional depthBounds on v9+ without
+ Early-ZS regression
+
+---
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c   | 81 ++++++++++++++-----
+ src/panfrost/vulkan/panvk_cmd_draw.h          |  8 +-
+ src/panfrost/vulkan/panvk_device.h            |  4 +
+ src/panfrost/vulkan/panvk_shader.h            |  7 ++
+ src/panfrost/vulkan/panvk_vX_blend.c          | 12 ++-
+ src/panfrost/vulkan/panvk_vX_cmd_draw.c       | 19 +++++
+ src/panfrost/vulkan/panvk_vX_device.c         |  2 +
+ .../vulkan/panvk_vX_physical_device.c         |  2 +-
+ src/panfrost/vulkan/panvk_vX_shader.c         | 70 ++++++++++++++++
+ 9 files changed, 182 insertions(+), 23 deletions(-)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index 00829b7..7bdd834 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -470,6 +470,36 @@ prepare_vs_desc(struct panvk_cmd_buffer *cmdbuf,
+    return VK_SUCCESS;
+ }
+ 
++static bool
++depth_bounds_active(const struct panvk_cmd_buffer *cmdbuf)
++{
++#if PAN_ARCH >= 9
++   const struct vk_dynamic_graphics_state *dyns =
++      &cmdbuf->vk.dynamic_graphics_state;
++
++   return !cmdbuf->state.gfx.vk_meta &&
++          (cmdbuf->state.gfx.render.bound_attachments &
++           MESA_VK_RP_ATTACHMENT_DEPTH_BIT) != 0 &&
++          dyns->ds.depth.bounds_test.enable &&
++          !dyns->rs.rasterizer_discard_enable;
++#else
++   return false;
++#endif
++}
++
++static inline const struct panvk_shader *
++get_draw_fs(const struct panvk_cmd_buffer *cmdbuf)
++{
++   const struct panvk_shader *fs = get_fs(cmdbuf);
++
++   if (!fs && depth_bounds_active(cmdbuf)) {
++      fs = panvk_per_arch(depth_bounds_fs)(
++         to_panvk_device(cmdbuf->vk.base.device));
++   }
++
++   return fs;
++}
++
+ static void
+ emit_varying_descs(const struct panvk_cmd_buffer *cmdbuf,
+                    struct mali_attribute_packed *descs)
+@@ -477,7 +507,7 @@ emit_varying_descs(const struct panvk_cmd_buffer *cmdbuf,
+    const struct panvk_shader_variant *vs =
+       get_vs(cmdbuf);
+    const struct panvk_shader_variant *fs =
+-      panvk_shader_only_variant(get_fs(cmdbuf));
++      panvk_shader_only_variant(get_draw_fs(cmdbuf));
+ 
+    const struct pan_varying_layout *vs_layout = &vs->info.varyings.formats;
+    const struct pan_varying_layout *fs_format = &fs->info.varyings.formats;
+@@ -521,10 +551,10 @@ emit_varying_descs(const struct panvk_cmd_buffer *cmdbuf,
+ }
+ 
+ static VkResult
+-prepare_fs_driver_set(struct panvk_cmd_buffer *cmdbuf)
++prepare_fs_driver_set(struct panvk_cmd_buffer *cmdbuf,
++                      const struct panvk_shader *fs)
+ {
+-   const struct panvk_shader_desc_info *fs_desc_info =
+-      &cmdbuf->state.gfx.fs.shader->desc_info;
++   const struct panvk_shader_desc_info *fs_desc_info = &fs->desc_info;
+    struct panvk_shader_desc_state *fs_desc_state = &cmdbuf->state.gfx.fs.desc;
+    const struct panvk_descriptor_state *desc_state =
+       &cmdbuf->state.gfx.desc_state;
+@@ -573,7 +603,7 @@ prepare_fs_desc(struct panvk_cmd_buffer *cmdbuf)
+    if (!fs_desc_dirty(cmdbuf))
+       return VK_SUCCESS;
+ 
+-   const struct panvk_shader *fs = get_fs(cmdbuf);
++   const struct panvk_shader *fs = get_draw_fs(cmdbuf);
+    struct panvk_shader_desc_state *fs_desc_state = &cmdbuf->state.gfx.fs.desc;
+ 
+    if (!fs) {
+@@ -584,7 +614,7 @@ prepare_fs_desc(struct panvk_cmd_buffer *cmdbuf)
+    const struct panvk_descriptor_state *desc_state =
+       &cmdbuf->state.gfx.desc_state;
+ 
+-   VkResult result = prepare_fs_driver_set(cmdbuf);
++   VkResult result = prepare_fs_driver_set(cmdbuf, fs);
+    if (result != VK_SUCCESS)
+       return result;
+ 
+@@ -601,7 +631,7 @@ prepare_descs(struct panvk_cmd_buffer *cmdbuf,
+               const struct panvk_draw_info *draw)
+ {
+    const struct panvk_shader *vs = cmdbuf->state.gfx.vs.shader;
+-   const struct panvk_shader *fs = get_fs(cmdbuf);
++   const struct panvk_shader *fs = get_draw_fs(cmdbuf);
+    struct panvk_descriptor_state *desc_state =
+       &cmdbuf->state.gfx.desc_state;
+    VkResult result;
+@@ -767,7 +797,7 @@ update_tls(struct panvk_cmd_buffer *cmdbuf)
+    const struct panvk_shader_variant *vs =
+       get_vs(cmdbuf);
+    const struct panvk_shader_variant *fs =
+-      panvk_shader_only_variant(get_fs(cmdbuf));
++      panvk_shader_only_variant(get_draw_fs(cmdbuf));
+    struct cs_builder *b =
+       panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_VERTEX_TILER);
+ 
+@@ -865,7 +895,7 @@ prepare_blend(struct panvk_cmd_buffer *cmdbuf)
+    uint64_t bds_gpu;
+    uint32_t bd_count = cmdbuf->state.gfx.render.fb.layout.rt_count;
+    const struct panvk_shader_variant *fs =
+-      panvk_shader_only_variant(get_fs(cmdbuf));
++      panvk_shader_only_variant(get_draw_fs(cmdbuf));
+    VkResult result = build_blend(cmdbuf, fs, &bds_gpu);
+    if (result != VK_SUCCESS)
+       return result;
+@@ -2291,7 +2321,7 @@ build_zsd(struct panvk_cmd_buffer *cmdbuf, struct pan_earlyzs_state earlyzs,
+    bool test_s = has_stencil_att(cmdbuf) && ds->stencil.test_enable;
+    bool test_z = has_depth_att(cmdbuf) && ds->depth.test_enable;
+    const struct panvk_shader_variant *fs =
+-      panvk_shader_only_variant(get_fs(cmdbuf));
++      panvk_shader_only_variant(get_draw_fs(cmdbuf));
+ 
+    struct pan_ptr zsd = panvk_cmd_alloc_desc(cmdbuf, DEPTH_STENCIL);
+    if (!zsd.gpu)
+@@ -2474,6 +2504,7 @@ build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
+    const struct vk_input_assembly_state *ia =
+       &cmdbuf->vk.dynamic_graphics_state.ia;
+ 
++   bool depth_bounds = depth_bounds_active(cmdbuf);
+    bool alpha_to_coverage = dyns->ms.alpha_to_coverage_enable;
+    bool writes_z = writes_depth(cmdbuf);
+    bool writes_s = writes_stencil(cmdbuf);
+@@ -2486,7 +2517,8 @@ build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
+          color_attachment_written_mask(fs, &dyns->cal, &dyns->cb);
+       out->rt_read = color_attachment_read_mask(fs, &dyns->ial, rt_mask);
+       shader_modifies_coverage = fs->info.fs.writes_coverage ||
+-                                 fs->info.fs.can_discard || alpha_to_coverage;
++                                 fs->info.fs.can_discard || alpha_to_coverage ||
++                                 depth_bounds;
+    }
+ 
+    bool msaa = dyns->ms.rasterization_samples > 1;
+@@ -2527,7 +2559,8 @@ build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
+          cfg.allow_forward_pixel_to_kill =
+             fs->info.fs.can_fpk && !(rt_mask & ~out->rt_written) &&
+             !(out->rt_read & out->rt_written) && !alpha_to_coverage &&
+-            !cmdbuf->state.gfx.cb.info.any_dest_read && !roa_color;
++            !cmdbuf->state.gfx.cb.info.any_dest_read && !roa_color &&
++            !depth_bounds;
+ 
+          cfg.allow_forward_pixel_to_be_killed = !fs->info.writes_global;
+ 
+@@ -2546,6 +2579,11 @@ build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
+          out->earlyzs =
+             pan_earlyzs_get(fs->fs.earlyzs_lut, writes_zs || oq,
+                             alpha_to_coverage, zs_always_passes, zs_read);
++         if (depth_bounds) {
++            out->earlyzs.kill = MALI_PIXEL_KILL_FORCE_LATE;
++            out->earlyzs.update = MALI_PIXEL_KILL_FORCE_LATE;
++            out->earlyzs.shader_readonly_zs = false;
++         }
+ 
+          cfg.pixel_kill_operation = (enum mali_pixel_kill)out->earlyzs.kill;
+          cfg.zs_update_operation = (enum mali_pixel_kill)out->earlyzs.update;
+@@ -2615,7 +2653,8 @@ build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
+       cfg.write_mask = out->rt_written;
+ #if PAN_ARCH >= 11
+       if (fs) {
+-         cfg.no_shader_depth_read = !z_attachment_read(fs, &dyns->ial);
++         cfg.no_shader_depth_read =
++            !z_attachment_read(fs, &dyns->ial) && !depth_bounds;
+          cfg.no_shader_stencil_read = !s_attachment_read(fs, &dyns->ial);
+       }
+ #endif
+@@ -2688,7 +2727,9 @@ prepare_dcd(struct panvk_cmd_buffer *cmdbuf,
+                      dyn_gfx_state_dirty(cmdbuf, COLOR_ATTACHMENT_MAP) ||
+                      dyn_gfx_state_dirty(cmdbuf, CB_ATTACHMENT_COUNT) ||
+                      dyn_gfx_state_dirty(cmdbuf, CB_COLOR_WRITE_ENABLES) ||
+-                     dyn_gfx_state_dirty(cmdbuf, CB_WRITE_MASKS);
++                     dyn_gfx_state_dirty(cmdbuf, CB_WRITE_MASKS) ||
++                     dyn_gfx_state_dirty(cmdbuf, DS_DEPTH_BOUNDS_TEST_ENABLE) ||
++                     gfx_state_dirty(cmdbuf, RENDER_STATE);
+ #if PAN_ARCH >= 13
+    dcd2_dirty |= dyn_gfx_state_dirty(cmdbuf, MS_ALPHA_TO_COVERAGE_ENABLE) ||
+                  dyn_gfx_state_dirty(cmdbuf, DS_DEPTH_TEST_ENABLE) ||
+@@ -2785,7 +2826,7 @@ set_tiler_idvs_flags(struct cs_builder *b, struct panvk_cmd_buffer *cmdbuf,
+    const struct panvk_shader_variant *vs =
+       get_vs(cmdbuf);
+    const struct panvk_shader_variant *fs =
+-      panvk_shader_only_variant(get_fs(cmdbuf));
++      panvk_shader_only_variant(get_draw_fs(cmdbuf));
+    const struct vk_dynamic_graphics_state *dyns =
+       &cmdbuf->vk.dynamic_graphics_state;
+    const struct vk_rasterization_state *rs = &dyns->rs;
+@@ -2870,7 +2911,7 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf,
+    const struct panvk_shader_variant *vs =
+       get_vs(cmdbuf);
+    const struct panvk_shader_variant *fs =
+-      panvk_shader_only_variant(get_fs(cmdbuf));
++      panvk_shader_only_variant(get_draw_fs(cmdbuf));
+    ASSERTED bool idvs = vs->info.vs.idvs;
+    VkResult result;
+ 
+@@ -3822,7 +3863,7 @@ gs_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw,
+    /* The layout of the emulation's output vertices: the geometry shader's own, or, for the
+     * internal shaders, which copy their input through, the vertex shader's. */
+    const struct panvk_shader_variant *out_rec = poly ? vs : gs;
+-   const struct panvk_shader_variant *fs = panvk_shader_only_variant(get_fs(cmdbuf));
++   const struct panvk_shader_variant *fs = panvk_shader_only_variant(get_draw_fs(cmdbuf));
+ 
+    if (!vs->gs.vs_for_gs || !panvk_priv_mem_check_alloc(gs->spd) ||
+        !panvk_priv_mem_check_alloc(rast->code_mem))
+@@ -4172,7 +4213,7 @@ tess_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw, u
+       gs_shader ? panvk_shader_only_variant(gs_shader) : NULL;
+    const struct panvk_shader_variant *rast =
+       panvk_shader_gs_rast_variant(gs_shader ? gs_shader : tes_shader);
+-   const struct panvk_shader_variant *fs = panvk_shader_only_variant(get_fs(cmdbuf));
++   const struct panvk_shader_variant *fs = panvk_shader_only_variant(get_draw_fs(cmdbuf));
+ 
+    if (!vs->gs.vs_for_gs || !panvk_priv_mem_check_alloc(tcs->spd) ||
+        !panvk_priv_mem_check_alloc(tes->spd) || (gs && !panvk_priv_mem_check_alloc(gs->spd)) ||
+@@ -4766,7 +4807,7 @@ tess_draw_can_coalesce(const struct panvk_cmd_buffer *cmdbuf,
+    const struct panvk_shader_variant *tes =
+       panvk_shader_only_variant(cmdbuf->state.gfx.tess.tes);
+    const struct panvk_shader_variant *fs =
+-      panvk_shader_only_variant(get_fs(cmdbuf));
++      panvk_shader_only_variant(get_draw_fs(cmdbuf));
+ 
+    if (!vs->gs.vs_for_gs || vs->gs.app_writes_memory || vs->gs.reads_instance_id ||
+        tcs->gs.app_writes_memory || tcs->gs.reads_instance_id ||
+@@ -6375,7 +6416,7 @@ panvk_per_arch(cmd_draw_fullscreen)(struct vk_command_buffer *cmd,
+    const struct panvk_shader_variant *vs =
+       get_vs(cmdbuf);
+    const struct panvk_shader_variant *fs =
+-      panvk_shader_only_variant(get_fs(cmdbuf));
++      panvk_shader_only_variant(get_draw_fs(cmdbuf));
+    const struct panvk_shader_desc_info *vs_desc_info =
+       &cmdbuf->state.gfx.vs.shader->desc_info;
+    const struct panvk_shader_desc_info *fs_desc_info =
+diff --git a/src/panfrost/vulkan/panvk_cmd_draw.h b/src/panfrost/vulkan/panvk_cmd_draw.h
+index 888e739..b613a85 100644
+--- a/src/panfrost/vulkan/panvk_cmd_draw.h
++++ b/src/panfrost/vulkan/panvk_cmd_draw.h
+@@ -569,6 +569,10 @@ fs_required(const struct panvk_cmd_graphics_state *state,
+    if (fs_info->outputs_written & BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK))
+       return true;
+ 
++   if (PAN_ARCH >= 9 && dyn_state->ds.depth.bounds_test.enable &&
++       (state->render.bound_attachments & MESA_VK_RP_ATTACHMENT_DEPTH_BIT))
++      return true;
++
+    /* If depth is written and not implied we need to execute.
+     * TODO: Predicate on Z/S writes being enabled */
+    return (fs_info->fs.writes_depth || fs_info->fs.writes_stencil);
+@@ -600,11 +604,13 @@ cached_fs_required(ASSERTED const struct panvk_cmd_graphics_state *state,
+ 
+ #define fs_user_dirty(__cmdbuf)                                                \
+    (gfx_state_dirty(cmdbuf, FS) ||                                             \
++    (!(__cmdbuf)->state.gfx.fs.shader && gfx_state_dirty(cmdbuf, RENDER_STATE)) || \
+     dyn_gfx_state_dirty(cmdbuf, RS_RASTERIZER_DISCARD_ENABLE) ||               \
+     dyn_gfx_state_dirty(cmdbuf, CB_ATTACHMENT_COUNT) ||                        \
+     dyn_gfx_state_dirty(cmdbuf, CB_COLOR_WRITE_ENABLES) ||                     \
+     dyn_gfx_state_dirty(cmdbuf, CB_WRITE_MASKS) ||                             \
+-    dyn_gfx_state_dirty(cmdbuf, MS_ALPHA_TO_COVERAGE_ENABLE))
++    dyn_gfx_state_dirty(cmdbuf, MS_ALPHA_TO_COVERAGE_ENABLE) ||                \
++    dyn_gfx_state_dirty(cmdbuf, DS_DEPTH_BOUNDS_TEST_ENABLE))
+ 
+ /* After a draw, all dirty flags are cleared except the FS dirty flag which
+  * needs to be set again if the draw didn't use the fragment shader. */
+diff --git a/src/panfrost/vulkan/panvk_device.h b/src/panfrost/vulkan/panvk_device.h
+index 6f5b3a2..da84198 100644
+--- a/src/panfrost/vulkan/panvk_device.h
++++ b/src/panfrost/vulkan/panvk_device.h
+@@ -99,6 +99,10 @@ struct panvk_device {
+       struct vk_shader *shader[2];
+    } polygon_gs;
+ 
++   /* v9+: empty fragment shader lowered with depth-bounds discard for draws that have
++    * depthBoundsTestEnable=true without a user fragment shader, built lazily under polygon_gs.lock. */
++   struct vk_shader *depth_bounds_fs;
++
+    /* v6/v7: the internal pass-through geometry shaders that capture the transform feedback of a
+     * vertex shader with no geometry or tess stage after it, one per xfb layout and input
+     * primitive class, built on first use (panvk_per_arch(xfb_passthrough_gs)). Under
+diff --git a/src/panfrost/vulkan/panvk_shader.h b/src/panfrost/vulkan/panvk_shader.h
+index dd1c96d..9475be8 100644
+--- a/src/panfrost/vulkan/panvk_shader.h
++++ b/src/panfrost/vulkan/panvk_shader.h
+@@ -176,6 +176,12 @@ struct panvk_graphics_sysvals {
+       /* PANVK_GS_MAX_VIEWPORTS x {min x, min y, max x, max y} in pixels, max exclusive: the
+        * scissor of each viewport a geometry shader can name. 0 when none does. */
+       aligned_u64 viewport_rects;
++      struct {
++         float min;
++         float max;
++         uint32_t enable;
++         uint32_t _pad;
++      } depth_bounds;
+    } fs;
+ 
+    struct panvk_input_attachment_info iam[INPUT_ATTACHMENT_MAP_SIZE];
+@@ -724,6 +730,7 @@ VkResult panvk_per_arch(create_shader)(
+    struct panvk_device *dev, nir_shader *nir, struct panvk_shader **shader_out);
+ 
+ struct panvk_shader *panvk_per_arch(polygon_mode_gs)(struct panvk_device *dev, bool points);
++struct panvk_shader *panvk_per_arch(depth_bounds_fs)(struct panvk_device *dev);
+ struct panvk_shader *panvk_per_arch(xfb_passthrough_gs)(struct panvk_device *dev,
+                                                         const struct panvk_shader_variant *vs,
+                                                         enum mesa_prim prim);
+diff --git a/src/panfrost/vulkan/panvk_vX_blend.c b/src/panfrost/vulkan/panvk_vX_blend.c
+index 4007ec7..02df8ef 100644
+--- a/src/panfrost/vulkan/panvk_vX_blend.c
++++ b/src/panfrost/vulkan/panvk_vX_blend.c
+@@ -277,12 +277,22 @@ panvk_per_arch(blend_emit_descs)(struct panvk_cmd_buffer *cmdbuf,
+    const struct vk_color_attachment_location_state *cal = &dyns->cal;
+    const struct panvk_shader_variant *fs =
+       panvk_shader_only_variant(cmdbuf->state.gfx.fs.shader);
++   struct panvk_blend_info *blend_info = &cmdbuf->state.gfx.cb.info;
++   if (!fs) {
++      memset(blend_info, 0, sizeof(*blend_info));
++      for (uint8_t i = 0; i < cmdbuf->state.gfx.render.fb.layout.rt_count; i++) {
++         pan_pack(&bds[i], BLEND, cfg) {
++            cfg.enable = false;
++            cfg.internal.mode = MALI_BLEND_MODE_OFF;
++         }
++      }
++      return VK_SUCCESS;
++   }
+    const struct pan_shader_info *fs_info = &fs->info;
+    uint64_t fs_code = panvk_shader_variant_get_dev_addr(fs);
+    const struct panvk_rendering_state *render = &cmdbuf->state.gfx.render;
+    const VkFormat *color_attachment_formats = render->color_attachments.fmts;
+    const uint8_t *color_attachment_samples = render->color_attachments.samples;
+-   struct panvk_blend_info *blend_info = &cmdbuf->state.gfx.cb.info;
+    struct pan_blend_state bs = {
+       .alpha_to_one = dyns->ms.alpha_to_one_enable,
+       .logicop_enable = cb->logic_op_enable,
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+index 5e7b217..7d840fd 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+@@ -1044,6 +1044,25 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
+    if (dyn_gfx_state_dirty(cmdbuf, INPUT_ATTACHMENT_MAP))
+       prepare_iam_sysvals(cmdbuf, dirty_sysvals);
+ 
++#if PAN_ARCH >= 9
++   if (dyn_gfx_state_dirty(cmdbuf, DS_DEPTH_BOUNDS_TEST_ENABLE) ||
++       dyn_gfx_state_dirty(cmdbuf, DS_DEPTH_BOUNDS_TEST_BOUNDS) ||
++       gfx_state_dirty(cmdbuf, RENDER_STATE)) {
++      const struct vk_depth_stencil_state *ds =
++         &cmdbuf->vk.dynamic_graphics_state.ds;
++      const bool active =
++         (cmdbuf->state.gfx.render.bound_attachments &
++          MESA_VK_RP_ATTACHMENT_DEPTH_BIT) != 0 &&
++         ds->depth.bounds_test.enable;
++      set_gfx_sysval(cmdbuf, dirty_sysvals, fs.depth_bounds.enable,
++                     active ? 1u : 0u);
++      set_gfx_sysval(cmdbuf, dirty_sysvals, fs.depth_bounds.min,
++                     ds->depth.bounds_test.min);
++      set_gfx_sysval(cmdbuf, dirty_sysvals, fs.depth_bounds.max,
++                     ds->depth.bounds_test.max);
++   }
++#endif
++
+    prepare_gs_viewports(cmdbuf, dirty_sysvals);
+ 
+    const struct panvk_shader_variant *vs =
+diff --git a/src/panfrost/vulkan/panvk_vX_device.c b/src/panfrost/vulkan/panvk_vX_device.c
+index 4edd3dc..cf7a2f3 100644
+--- a/src/panfrost/vulkan/panvk_vX_device.c
++++ b/src/panfrost/vulkan/panvk_vX_device.c
+@@ -960,6 +960,8 @@ panvk_per_arch(destroy_device)(struct panvk_device *device,
+       if (device->polygon_gs.shader[i])
+          vk_shader_destroy(&device->vk, device->polygon_gs.shader[i], NULL);
+    }
++   if (device->depth_bounds_fs)
++      vk_shader_destroy(&device->vk, device->depth_bounds_fs, NULL);
+    panvk_per_arch(destroy_xfb_passthrough_gs)(device);
+    simple_mtx_destroy(&device->polygon_gs.lock);
+ 
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index cb97447..079695c 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -357,7 +357,7 @@ panvk_per_arch(get_physical_device_features)(
+       /* An internal geometry shader draws the lines or points (polygon_mode_gs); on v9+ between
+        * the vertex shader's PANVK_VS_VARIANT_POLY_* variants. */
+       .fillModeNonSolid = true,
+-      .depthBounds = false,
++      .depthBounds = PAN_ARCH >= 9,
+       .wideLines = true,
+       .largePoints = true,
+       /* blend shaders force alpha to one (panvk_vX_blend.c), JM and CSF */
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index 39b0077..853bc10 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -646,6 +646,18 @@ vs_may_draw_polygon_mode(const struct vk_features *features,
+    return state->rs->polygon_mode != VK_POLYGON_MODE_FILL;
+ }
+ 
++static bool
++fs_may_depth_bounds(const struct vk_graphics_pipeline_state *state)
++{
++   if (PAN_ARCH < 9)
++      return false;
++   if (!state || !state->ds)
++      return true;
++   if (BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_DS_DEPTH_BOUNDS_TEST_ENABLE))
++      return true;
++   return state->ds->depth.bounds_test.enable;
++}
++
+ static void
+ panvk_hash_state(struct vk_physical_device *device,
+                  const struct vk_graphics_pipeline_state *state,
+@@ -680,6 +692,11 @@ panvk_hash_state(struct vk_physical_device *device,
+    const bool mediump_16bit = panvk_mediump_16bit();
+    _mesa_blake3_update(&blake3_ctx, &mediump_16bit, sizeof(mediump_16bit));
+ 
++   if (PAN_ARCH >= 9 && (stages & VK_SHADER_STAGE_FRAGMENT_BIT)) {
++      const bool depth_bounds = fs_may_depth_bounds(state);
++      _mesa_blake3_update(&blake3_ctx, &depth_bounds, sizeof(depth_bounds));
++   }
++
+    if (PAN_ARCH >= 9 && (stages & VK_SHADER_STAGE_VERTEX_BIT)) {
+       const bool poly = vs_may_draw_polygon_mode(enabled_features, state);
+       _mesa_blake3_update(&blake3_ctx, &poly, sizeof(poly));
+@@ -2218,6 +2235,37 @@ panvk_nir_lower_clip_cull_fs(nir_shader *nir, unsigned clip_count, unsigned cull
+    return true;
+ }
+ 
++static bool
++panvk_nir_lower_depth_bounds_fs(nir_shader *nir)
++{
++   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++   nir_builder b = nir_builder_at(nir_before_impl(impl));
++
++   nir_def *enable = load_sysval(&b, graphics, 32, fs.depth_bounds.enable);
++   nir_push_if(&b, nir_ine_imm(&b, enable, 0));
++   {
++      nir_io_semantics iosem = {
++         .location = FRAG_RESULT_DEPTH,
++         .num_slots = 1,
++      };
++      nir_def *depth = nir_load_tile_pan(
++         &b, 1, 32,
++         pan_nir_tile_location_sample(&b, FRAG_RESULT_DEPTH, nir_load_sample_id(&b)),
++         pan_nir_tile_default_coverage(&b),
++         nir_imm_int(&b, 0), .dest_type = nir_type_float32,
++         .io_semantics = iosem);
++      nir_def *min_z = load_sysval(&b, graphics, 32, fs.depth_bounds.min);
++      nir_def *max_z = load_sysval(&b, graphics, 32, fs.depth_bounds.max);
++      nir_def *out_of_bounds =
++         nir_ior(&b, nir_flt(&b, depth, min_z), nir_flt(&b, max_z, depth));
++      nir_discard_if(&b, out_of_bounds);
++   }
++   nir_pop_if(&b, NULL);
++
++   nir_progress(true, impl, nir_metadata_none);
++   return true;
++}
++
+ /* A vertex shader whose transform feedback the pass-through geometry shader can capture when no
+  * geometry or tess stage follows it (panvk_per_arch(xfb_passthrough_gs)). It is compiled for the
+  * emulation (clip space), so every draw with it alone goes that way, capturing or not. */
+@@ -2530,6 +2578,8 @@ panvk_compile_shader(struct panvk_device *dev,
+       NIR_PASS(_, nir, panvk_nir_lower_clip_cull_fs, prev_clip_count, prev_cull_count);
+       if (prev_gs_viewport)
+          NIR_PASS(_, nir, panvk_nir_lower_viewport_scissor_fs);
++      if (fs_may_depth_bounds(state))
++         NIR_PASS(_, nir, panvk_nir_lower_depth_bounds_fs);
+ 
+       /* Lower input intrinsics for fragment shaders early to get the max
+        * number of varying loads, as this number is required during descriptor
+@@ -4167,6 +4217,26 @@ panvk_per_arch(polygon_mode_gs)(struct panvk_device *dev, bool points)
+              : NULL;
+ }
+ 
++struct panvk_shader *
++panvk_per_arch(depth_bounds_fs)(struct panvk_device *dev)
++{
++   simple_mtx_lock(&dev->polygon_gs.lock);
++   if (!dev->depth_bounds_fs) {
++      const nir_shader_compiler_options *opts =
++         pan_get_nir_shader_compiler_options(PAN_ARCH, MESA_SHADER_FRAGMENT, false);
++      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, opts,
++                                                     "panvk_depth_bounds_fs");
++      struct panvk_shader *shader;
++      if (panvk_per_arch(create_shader)(dev, b.shader, &shader) == VK_SUCCESS)
++         dev->depth_bounds_fs = &shader->vk;
++   }
++   simple_mtx_unlock(&dev->polygon_gs.lock);
++
++   return dev->depth_bounds_fs
++             ? container_of(dev->depth_bounds_fs, struct panvk_shader, vk)
++             : NULL;
++}
++
+ /*
+  * Transform feedback from a vertex shader with no geometry or tess stage after it. Capture lives
+  * in the geometry shader emulation, which already assembles primitives in draw order (strips,
+-- 
+2.55.0
+

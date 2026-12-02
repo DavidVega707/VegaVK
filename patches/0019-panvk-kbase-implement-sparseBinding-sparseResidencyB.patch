@@ -1,0 +1,713 @@
+From 50bdf3add0555d839fa0f7b3c81d9f27c088a3f7 Mon Sep 17 00:00:00 2001
+From: DavidVega707 <71233090+DavidVega707@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 19:57:05 -0600
+Subject: [PATCH 19/19] panvk/kbase: implement sparseBinding,
+ sparseResidencyBuffer, sparseResidencyImage2D via MEM_ALIAS
+
+---
+ src/panfrost/lib/kmod/kbase_kmod.c            | 213 ++++++++++++++++++
+ src/panfrost/lib/kmod/kbase_kmod.h            |   6 +
+ src/panfrost/vulkan/panvk_async_bind.c        | 120 ++++++++++
+ src/panfrost/vulkan/panvk_buffer.c            |  90 ++++----
+ src/panfrost/vulkan/panvk_buffer.h            |   1 +
+ src/panfrost/vulkan/panvk_image.c             | 108 +++++----
+ src/panfrost/vulkan/panvk_image.h             |   1 +
+ .../vulkan/panvk_vX_physical_device.c         |   2 +-
+ 8 files changed, 458 insertions(+), 83 deletions(-)
+
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+index 2871ffa..3d1a2d4 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -323,6 +323,7 @@ struct kbase_kmod_dev {
+    bool csf;
+    struct drm_panthor_csif_info csif;
+    struct kbase_csf_dev *csfq;
++   struct pan_kmod_bo *sparse_zero_bo;
+ };
+ 
+ static void kbase_queue_init(struct kbase_queue *q);
+@@ -612,6 +613,8 @@ err_free_dev:
+    return NULL;
+ }
+ 
++static void kbase_kmod_bo_free(struct pan_kmod_bo *bo);
++
+ static void
+ kbase_kmod_dev_destroy(struct pan_kmod_dev *dev)
+ {
+@@ -619,6 +622,8 @@ kbase_kmod_dev_destroy(struct pan_kmod_dev *dev)
+ 
+    kbase_csf_dev_finish(kbase_dev);
+    kbase_queue_finish(kbase_dev);
++   if (kbase_dev->sparse_zero_bo)
++      kbase_kmod_bo_free(kbase_dev->sparse_zero_bo);
+    pan_kmod_dev_cleanup(dev);
+    pan_kmod_free(dev->allocator, kbase_dev);
+ }
+@@ -2174,6 +2179,214 @@ pan_kmod_kbase_bo_map_repeated(struct pan_kmod_bo *bo, unsigned count, uint64_t
+    return (uint64_t)(uintptr_t)p;
+ }
+ 
++struct kbase_sparse_page {
++   uint64_t bo_va;
++   uint64_t page_off;
++};
++
++struct kbase_sparse_alias {
++   void *cpu;
++   size_t size;
++};
++
++struct kbase_sparse_res {
++   uint64_t nr_pages;
++   struct kbase_sparse_page *pages;
++   uint64_t current_va;
++   struct kbase_sparse_alias *aliases;
++   uint32_t nr_aliases;
++   uint32_t cap_aliases;
++};
++
++static uint64_t
++kbase_sparse_get_zero_va(struct kbase_kmod_dev *kbase_dev)
++{
++   static pthread_mutex_t zero_lock = PTHREAD_MUTEX_INITIALIZER;
++   pthread_mutex_lock(&zero_lock);
++   if (!kbase_dev->sparse_zero_bo) {
++      struct pan_kmod_bo *bo = kbase_kmod_bo_alloc(&kbase_dev->base, NULL, 65536, 0);
++      if (bo) {
++         struct kbase_kmod_bo *kbo = container_of(bo, struct kbase_kmod_bo, base);
++         memset((void *)(uintptr_t)kbo->gpu_va, 0, 65536);
++         kbase_dev->sparse_zero_bo = bo;
++      }
++   }
++   uint64_t va = 0;
++   if (kbase_dev->sparse_zero_bo) {
++      struct kbase_kmod_bo *kbo = container_of(kbase_dev->sparse_zero_bo, struct kbase_kmod_bo, base);
++      va = kbo->gpu_va;
++   }
++   pthread_mutex_unlock(&zero_lock);
++   return va;
++}
++
++static int
++kbase_sparse_rebuild(struct kbase_kmod_dev *kbase_dev, struct kbase_sparse_res *res,
++                     uint64_t *out_va)
++{
++   uint64_t stride = 1;
++   for (uint64_t cand = 16; cand > 1; cand >>= 1) {
++      if (res->nr_pages % cand != 0)
++         continue;
++      bool ok = true;
++      uint64_t chunks = res->nr_pages / cand;
++      for (uint64_t c = 0; c < chunks && ok; c++) {
++         uint64_t base_idx = c * cand;
++         uint64_t bo_va = res->pages[base_idx].bo_va;
++         uint64_t base_off = res->pages[base_idx].page_off;
++         for (uint64_t p = 1; p < cand; p++) {
++            if (res->pages[base_idx + p].bo_va != bo_va ||
++                res->pages[base_idx + p].page_off != base_off + p) {
++               ok = false;
++               break;
++            }
++         }
++      }
++      if (ok) {
++         stride = cand;
++         break;
++      }
++   }
++
++   uint32_t nents = (uint32_t)(res->nr_pages / stride);
++   struct kbase_mem_aliasing_info *ai = calloc(nents, sizeof(*ai));
++   if (!ai)
++      return -1;
++
++   for (uint32_t c = 0; c < nents; c++) {
++      uint64_t base_idx = (uint64_t)c * stride;
++      ai[c] = (struct kbase_mem_aliasing_info){
++         .handle = res->pages[base_idx].bo_va,
++         .offset = res->pages[base_idx].page_off,
++         .length = stride,
++      };
++   }
++
++   union kbase_ioctl_mem_alias req = {
++      .in = {
++         .flags = BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR | BASE_MEM_PROT_CPU_RD |
++                  BASE_MEM_COHERENT_LOCAL,
++         .stride = stride,
++         .nents = nents,
++         .aliasing_info = (uint64_t)(uintptr_t)ai,
++      },
++   };
++   int err = pan_kmod_ioctl(kbase_dev->base.fd, KBASE_IOCTL_MEM_ALIAS, &req);
++   free(ai);
++   if (err) {
++      mesa_loge("kbase: sparse MEM_ALIAS (%u ents, stride=%" PRIu64 ", %" PRIu64 " pages) failed (err=%d)",
++                nents, stride, res->nr_pages, errno);
++      return -1;
++   }
++
++   size_t size = (size_t)req.out.va_pages * 4096;
++   void *p = mmap(NULL, size, PROT_READ, MAP_SHARED, kbase_dev->base.fd, (off_t)req.out.gpu_va);
++   if (p == MAP_FAILED) {
++      mesa_loge("kbase: sparse mmap failed (err=%d)", errno);
++      return -1;
++   }
++
++   if (res->nr_aliases == res->cap_aliases) {
++      uint32_t new_cap = res->cap_aliases ? res->cap_aliases * 2 : 4;
++      struct kbase_sparse_alias *tmp =
++         realloc(res->aliases, new_cap * sizeof(*res->aliases));
++      if (!tmp) {
++         munmap(p, size);
++         return -1;
++      }
++      res->aliases = tmp;
++      res->cap_aliases = new_cap;
++   }
++   res->aliases[res->nr_aliases++] = (struct kbase_sparse_alias){.cpu = p, .size = size};
++   res->current_va = (uint64_t)(uintptr_t)p;
++   if (out_va)
++      *out_va = res->current_va;
++   return 0;
++}
++
++uint64_t
++pan_kmod_kbase_sparse_create(struct pan_kmod_dev *dev, uint64_t size, void **out_handle)
++{
++   struct kbase_kmod_dev *kbase_dev = container_of(dev, struct kbase_kmod_dev, base);
++   uint64_t zero_va = kbase_sparse_get_zero_va(kbase_dev);
++   if (!zero_va)
++      return 0;
++
++   struct kbase_sparse_res *res = calloc(1, sizeof(*res));
++   if (!res)
++      return 0;
++
++   res->nr_pages = DIV_ROUND_UP(size, 4096);
++   res->pages = malloc(res->nr_pages * sizeof(*res->pages));
++   if (!res->pages) {
++      free(res);
++      return 0;
++   }
++   for (uint64_t i = 0; i < res->nr_pages; i++) {
++      res->pages[i] = (struct kbase_sparse_page){
++         .bo_va = zero_va,
++         .page_off = i & 15,
++      };
++   }
++
++   uint64_t va = 0;
++   if (kbase_sparse_rebuild(kbase_dev, res, &va)) {
++      free(res->pages);
++      free(res);
++      return 0;
++   }
++   *out_handle = res;
++   return va;
++}
++
++int
++pan_kmod_kbase_sparse_bind(struct pan_kmod_dev *dev, void *handle, uint64_t resource_offset,
++                           uint64_t size, struct pan_kmod_bo *mem_bo, uint64_t mem_offset,
++                           uint64_t *out_new_va)
++{
++   struct kbase_kmod_dev *kbase_dev = container_of(dev, struct kbase_kmod_dev, base);
++   struct kbase_sparse_res *res = handle;
++   uint64_t start_page = resource_offset / 4096;
++   uint64_t page_count = DIV_ROUND_UP(size, 4096);
++
++   if (!res || start_page + page_count > res->nr_pages)
++      return -1;
++
++   if (mem_bo) {
++      struct kbase_kmod_bo *kbo = container_of(mem_bo, struct kbase_kmod_bo, base);
++      uint64_t mem_start_page = mem_offset / 4096;
++      for (uint64_t i = 0; i < page_count; i++) {
++         res->pages[start_page + i] = (struct kbase_sparse_page){
++            .bo_va = kbo->gpu_va,
++            .page_off = mem_start_page + i,
++         };
++      }
++   } else {
++      uint64_t zero_va = kbase_sparse_get_zero_va(kbase_dev);
++      for (uint64_t i = 0; i < page_count; i++) {
++         res->pages[start_page + i] = (struct kbase_sparse_page){
++            .bo_va = zero_va,
++            .page_off = (start_page + i) & 15,
++         };
++      }
++   }
++
++   return kbase_sparse_rebuild(kbase_dev, res, out_new_va);
++}
++
++void
++pan_kmod_kbase_sparse_destroy(struct pan_kmod_dev *dev, void *handle)
++{
++   struct kbase_sparse_res *res = handle;
++   if (!res)
++      return;
++   for (uint32_t i = 0; i < res->nr_aliases; i++)
++      munmap(res->aliases[i].cpu, res->aliases[i].size);
++   free(res->aliases);
++   free(res->pages);
++   free(res);
++}
++
+ void
+ pan_kmod_kbase_unmap_repeated(struct pan_kmod_bo *bo, uint64_t va, unsigned count)
+ {
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.h b/src/panfrost/lib/kmod/kbase_kmod.h
+index 7fd6ee0..8eeb551 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.h
++++ b/src/panfrost/lib/kmod/kbase_kmod.h
+@@ -197,4 +197,10 @@ bool pan_kmod_kbase_csf_wait(struct pan_kmod_kbase_csf_group *group, uint64_t se
+ int pan_kmod_kbase_csf_fence_fd(struct pan_kmod_kbase_csf_group *group, uint64_t seq);
+ bool pan_kmod_kbase_csf_group_faulted(const struct pan_kmod_kbase_csf_group *group);
+ 
++uint64_t pan_kmod_kbase_sparse_create(struct pan_kmod_dev *dev, uint64_t size, void **out_handle);
++int pan_kmod_kbase_sparse_bind(struct pan_kmod_dev *dev, void *handle, uint64_t resource_offset,
++                               uint64_t size, struct pan_kmod_bo *mem_bo, uint64_t mem_offset,
++                               uint64_t *out_new_va);
++void pan_kmod_kbase_sparse_destroy(struct pan_kmod_dev *dev, void *handle);
++
+ #endif /* KBASE_KMOD_H */
+diff --git a/src/panfrost/vulkan/panvk_async_bind.c b/src/panfrost/vulkan/panvk_async_bind.c
+index 106590b..560a983 100644
+--- a/src/panfrost/vulkan/panvk_async_bind.c
++++ b/src/panfrost/vulkan/panvk_async_bind.c
+@@ -11,6 +11,7 @@
+ #include "panvk_image.h"
+ #include "panvk_macros.h"
+ #include "pan_layout.h"
++#include "kmod/kbase_kmod.h"
+ 
+ #include "vk_drm_syncobj.h"
+ #include "vk_log.h"
+@@ -408,11 +409,130 @@ panvk_async_bind_do(struct panvk_async_bind *submit,
+    return panvk_async_bind_process_signals(submit);
+ }
+ 
++static VkResult
++panvk_kbase_queue_vm_bind(struct vk_queue *vk_queue,
++                          struct vk_queue_submit *vk_submit)
++{
++   struct panvk_device *device = to_panvk_device(vk_queue->base.device);
++
++   for (uint32_t i = 0; i < vk_submit->wait_count; i++) {
++      VkResult res = vk_sync_wait(&device->vk, vk_submit->waits[i].sync,
++                                  vk_submit->waits[i].wait_value,
++                                  VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
++      if (res != VK_SUCCESS)
++         return vk_queue_set_lost(vk_queue, "kbase sparse wait failed");
++   }
++
++   for (uint32_t i = 0; i < vk_submit->buffer_bind_count; i++) {
++      VK_FROM_HANDLE(panvk_buffer, buf, vk_submit->buffer_binds[i].buffer);
++      assert(buf->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT);
++      uint64_t new_va = buf->vk.device_address;
++
++      for (uint32_t j = 0; j < vk_submit->buffer_binds[i].bindCount; j++) {
++         const VkSparseMemoryBind *mbind = &vk_submit->buffer_binds[i].pBinds[j];
++         VK_FROM_HANDLE(panvk_device_memory, mem, mbind->memory);
++         uint64_t sz = mbind->size == VK_WHOLE_SIZE
++                          ? buf->vk.size - mbind->resourceOffset
++                          : mbind->size;
++         if (pan_kmod_kbase_sparse_bind(device->kmod.dev, buf->kbase_sparse,
++                                        mbind->resourceOffset, sz,
++                                        mem ? mem->bo : NULL,
++                                        mbind->memoryOffset, &new_va))
++            return vk_queue_set_lost(vk_queue, "kbase sparse buffer bind failed");
++      }
++      buf->vk.device_address = new_va;
++   }
++
++   for (uint32_t i = 0; i < vk_submit->image_opaque_bind_count; i++) {
++      VK_FROM_HANDLE(panvk_image, image,
++                     vk_submit->image_opaque_binds[i].image);
++      assert(image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT);
++      uint64_t new_va = image->sparse.device_address;
++
++      for (uint32_t j = 0; j < vk_submit->image_opaque_binds[i].bindCount; j++) {
++         const VkSparseMemoryBind *mbind =
++            &vk_submit->image_opaque_binds[i].pBinds[j];
++         VK_FROM_HANDLE(panvk_device_memory, mem, mbind->memory);
++         if (pan_kmod_kbase_sparse_bind(device->kmod.dev,
++                                        image->sparse.kbase_sparse,
++                                        mbind->resourceOffset, mbind->size,
++                                        mem ? mem->bo : NULL,
++                                        mbind->memoryOffset, &new_va))
++            return vk_queue_set_lost(vk_queue, "kbase sparse image opaque bind failed");
++      }
++      image->sparse.device_address = new_va;
++      for (unsigned plane = 0; plane < image->plane_count; plane++)
++         image->planes[plane].plane.base = new_va;
++   }
++
++   for (uint32_t i = 0; i < vk_submit->image_bind_count; i++) {
++      VK_FROM_HANDLE(panvk_image, image, vk_submit->image_binds[i].image);
++      assert(image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT);
++      assert(image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT);
++      struct panvk_sparse_block_desc sblock =
++         panvk_get_sparse_block_desc(image->vk.image_type, image->vk.format);
++      uint64_t new_va = image->sparse.device_address;
++
++      for (uint32_t j = 0; j < vk_submit->image_binds[i].bindCount; j++) {
++         const VkSparseImageMemoryBind *ibind =
++            &vk_submit->image_binds[i].pBinds[j];
++         VkOffset3D max = {
++            ibind->offset.x + ibind->extent.width,
++            ibind->offset.y + ibind->extent.height,
++            ibind->offset.z + ibind->extent.depth,
++         };
++         struct panvk_sparse_block_memory_bind bind = {
++            .plane_index = 0,
++            .level = ibind->subresource.mipLevel,
++            .layer = ibind->subresource.arrayLayer,
++            .offset = {},
++            .extent = sblock.extent,
++            .mem = ibind->memory,
++            .mem_offset = ibind->memoryOffset,
++         };
++         for (bind.offset.z = ibind->offset.z; bind.offset.z < max.z;
++              bind.offset.z += sblock.extent.depth) {
++            for (bind.offset.y = ibind->offset.y; bind.offset.y < max.y;
++                 bind.offset.y += sblock.extent.height) {
++               for (bind.offset.x = ibind->offset.x; bind.offset.x < max.x;
++                    bind.offset.x += sblock.extent.width) {
++                  VkSparseMemoryBind mbind = image_to_mem_bind(image, &bind);
++                  VK_FROM_HANDLE(panvk_device_memory, mem, mbind.memory);
++                  if (pan_kmod_kbase_sparse_bind(
++                         device->kmod.dev, image->sparse.kbase_sparse,
++                         mbind.resourceOffset, mbind.size,
++                         mem ? mem->bo : NULL, mbind.memoryOffset, &new_va))
++                     return vk_queue_set_lost(vk_queue, "kbase sparse image bind failed");
++                  bind.mem_offset += sblock.size_B;
++               }
++            }
++         }
++      }
++      image->sparse.device_address = new_va;
++      for (unsigned plane = 0; plane < image->plane_count; plane++)
++         image->planes[plane].plane.base = new_va;
++   }
++
++   if (vk_submit->signal_count) {
++      uint32_t *handles = malloc(vk_submit->signal_count * sizeof(uint32_t));
++      if (!handles)
++         return vk_queue_set_lost(vk_queue, "out of memory signaling sparse bind");
++      for (uint32_t i = 0; i < vk_submit->signal_count; i++)
++         handles[i] = vk_sync_as_drm_syncobj(vk_submit->signals[i].sync)->syncobj;
++      device->vk.sync->signal(device->vk.sync, handles, vk_submit->signal_count);
++      free(handles);
++   }
++
++   return VK_SUCCESS;
++}
++
+ VkResult
+ panvk_queue_vm_bind(struct vk_queue *vk_queue,
+                     struct vk_queue_submit *vk_submit, uint32_t syncobj_handle)
+ {
+    struct panvk_device *device = to_panvk_device(vk_queue->base.device);
++   if (pan_kmod_dev_is_kbase(device->kmod.dev))
++      return panvk_kbase_queue_vm_bind(vk_queue, vk_submit);
+    struct panvk_async_bind submit;
+    VkResult result = VK_SUCCESS;
+ 
+diff --git a/src/panfrost/vulkan/panvk_buffer.c b/src/panfrost/vulkan/panvk_buffer.c
+index 9301fc7..0d126d2 100644
+--- a/src/panfrost/vulkan/panvk_buffer.c
++++ b/src/panfrost/vulkan/panvk_buffer.c
+@@ -9,6 +9,7 @@
+ #include "panvk_entrypoints.h"
+ 
+ #include "pan_props.h"
++#include "kmod/kbase_kmod.h"
+ 
+ #include "vk_log.h"
+ 
+@@ -122,33 +123,42 @@ panvk_CreateBuffer(VkDevice _device, const VkBufferCreateInfo *pCreateInfo,
+    if (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) {
+       uint64_t va_range = panvk_buffer_get_sparse_size(buffer);
+ 
+-      buffer->vk.device_address =
+-         panvk_as_alloc(device, PANVK_NO_EXEC_VA_HEAP, va_range,
+-                        pan_choose_gpu_va_alignment(device->kmod.vm, va_range));
+-      if (!buffer->vk.device_address) {
+-         result = panvk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+-         goto err_destroy_buffer;
+-      }
+-
+-      if ((buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT) ||
+-          PANVK_DEBUG(FORCE_BLACKHOLE)) {
+-         /* Map last so that we don't have a possibility of getting any more
+-          * errors, in which case we'd have to unmap.
+-          */
+-         struct pan_kmod_vm_op map = {
+-            .type = PAN_KMOD_VM_OP_TYPE_MAP,
+-            .va = {
+-               .start = buffer->vk.device_address,
+-               .size = va_range,
+-            },
+-            .flags = PAN_KMOD_VM_OP_OP_MAP_SPARSE,
+-         };
+-
+-         int ret = pan_kmod_vm_bind(device->kmod.vm,
+-                                    PAN_KMOD_VM_OP_MODE_IMMEDIATE, &map, 1);
+-         if (ret) {
++      if (pan_kmod_dev_is_kbase(device->kmod.dev)) {
++         buffer->vk.device_address = pan_kmod_kbase_sparse_create(
++            device->kmod.dev, va_range, &buffer->kbase_sparse);
++         if (!buffer->vk.device_address) {
++            result = panvk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++            goto err_destroy_buffer;
++         }
++      } else {
++         buffer->vk.device_address =
++            panvk_as_alloc(device, PANVK_NO_EXEC_VA_HEAP, va_range,
++                           pan_choose_gpu_va_alignment(device->kmod.vm, va_range));
++         if (!buffer->vk.device_address) {
+             result = panvk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+-            goto err_free_va;
++            goto err_destroy_buffer;
++         }
++
++         if ((buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT) ||
++             PANVK_DEBUG(FORCE_BLACKHOLE)) {
++            /* Map last so that we don't have a possibility of getting any more
++             * errors, in which case we'd have to unmap.
++             */
++            struct pan_kmod_vm_op map = {
++               .type = PAN_KMOD_VM_OP_TYPE_MAP,
++               .va = {
++                  .start = buffer->vk.device_address,
++                  .size = va_range,
++               },
++               .flags = PAN_KMOD_VM_OP_OP_MAP_SPARSE,
++            };
++
++            int ret = pan_kmod_vm_bind(device->kmod.vm,
++                                       PAN_KMOD_VM_OP_MODE_IMMEDIATE, &map, 1);
++            if (ret) {
++               result = panvk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++               goto err_free_va;
++            }
+          }
+       }
+    }
+@@ -190,18 +200,22 @@ panvk_DestroyBuffer(VkDevice _device, VkBuffer _buffer,
+                                    buffer->vk.device_address, va_range,
+                                    VK_DEVICE_ADDRESS_BINDING_TYPE_UNBIND_EXT);
+ 
+-      struct pan_kmod_vm_op unmap = {
+-         .type = PAN_KMOD_VM_OP_TYPE_UNMAP,
+-         .va = {
+-            .start = buffer->vk.device_address,
+-            .size = va_range,
+-         },
+-      };
+-      ASSERTED int ret = pan_kmod_vm_bind(
+-         device->kmod.vm, PAN_KMOD_VM_OP_MODE_IMMEDIATE, &unmap, 1);
+-      assert(!ret);
+-
+-      panvk_as_free(device, buffer->vk.device_address, va_range);
++      if (buffer->kbase_sparse) {
++         pan_kmod_kbase_sparse_destroy(device->kmod.dev, buffer->kbase_sparse);
++      } else {
++         struct pan_kmod_vm_op unmap = {
++            .type = PAN_KMOD_VM_OP_TYPE_UNMAP,
++            .va = {
++               .start = buffer->vk.device_address,
++               .size = va_range,
++            },
++         };
++         ASSERTED int ret = pan_kmod_vm_bind(
++            device->kmod.vm, PAN_KMOD_VM_OP_MODE_IMMEDIATE, &unmap, 1);
++         assert(!ret);
++
++         panvk_as_free(device, buffer->vk.device_address, va_range);
++      }
+    } else if (buffer->vk.device_address) {
+       panvk_address_binding_report(device, &buffer->vk.base,
+                                    buffer->vk.device_address, buffer->vk.size,
+diff --git a/src/panfrost/vulkan/panvk_buffer.h b/src/panfrost/vulkan/panvk_buffer.h
+index 5b3b47f..5db2e8e 100644
+--- a/src/panfrost/vulkan/panvk_buffer.h
++++ b/src/panfrost/vulkan/panvk_buffer.h
+@@ -14,6 +14,7 @@ struct panvk_priv_bo;
+ 
+ struct panvk_buffer {
+    struct vk_buffer vk;
++   void *kbase_sparse;
+ };
+ 
+ VK_DEFINE_NONDISP_HANDLE_CASTS(panvk_buffer, vk.base, VkBuffer,
+diff --git a/src/panfrost/vulkan/panvk_image.c b/src/panfrost/vulkan/panvk_image.c
+index 00c5e97..ca0e53d 100644
+--- a/src/panfrost/vulkan/panvk_image.c
++++ b/src/panfrost/vulkan/panvk_image.c
+@@ -14,6 +14,7 @@
+ 
+ #include "pan_afbc.h"
+ #include "pan_props.h"
++#include "kmod/kbase_kmod.h"
+ 
+ #include "panvk_android.h"
+ #include "panvk_bc_emu.h"
+@@ -831,42 +832,56 @@ panvk_CreateImage(VkDevice device, const VkImageCreateInfo *pCreateInfo,
+ 
+    if (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) {
+       uint64_t va_range = panvk_image_get_sparse_size(image);
+-      /* Sparse images must be aligned to the sparse block size */
+-      uint64_t alignment =
+-         MAX2(pan_choose_gpu_va_alignment(dev->kmod.vm, va_range),
+-              STANDARD_SPARSE_BLOCK_SIZE_B);
+-
+-      image->sparse.device_address =
+-         panvk_as_alloc(dev, PANVK_NO_EXEC_VA_HEAP, va_range, alignment);
+-      if (!image->sparse.device_address) {
+-         result = panvk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+-         goto err_destroy_image;
+-      }
++      if (pan_kmod_dev_is_kbase(dev->kmod.dev)) {
++         image->sparse.device_address = pan_kmod_kbase_sparse_create(
++            dev->kmod.dev, va_range, &image->sparse.kbase_sparse);
++         if (!image->sparse.device_address) {
++            result = panvk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++            goto err_destroy_image;
++         }
+ 
+-      for (unsigned plane = 0; plane < image->plane_count; plane++) {
+-         panvk_image_plane_bind_addr(dev, &image->planes[plane],
+-                                     image->sparse.device_address);
+-      }
++         for (unsigned plane = 0; plane < image->plane_count; plane++) {
++            panvk_image_plane_bind_addr(dev, &image->planes[plane],
++                                        image->sparse.device_address);
++         }
++      } else {
++         /* Sparse images must be aligned to the sparse block size */
++         uint64_t alignment =
++            MAX2(pan_choose_gpu_va_alignment(dev->kmod.vm, va_range),
++                 STANDARD_SPARSE_BLOCK_SIZE_B);
++
++         image->sparse.device_address =
++            panvk_as_alloc(dev, PANVK_NO_EXEC_VA_HEAP, va_range, alignment);
++         if (!image->sparse.device_address) {
++            result = panvk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++            goto err_destroy_image;
++         }
+ 
+-      if ((image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT) ||
+-          PANVK_DEBUG(FORCE_BLACKHOLE)) {
+-         /* Map last so that we don't have a possibility of getting any more
+-          * errors, in which case we'd have to unmap.
+-          */
+-         struct pan_kmod_vm_op map = {
+-            .type = PAN_KMOD_VM_OP_TYPE_MAP,
+-            .va = {
+-               .start = image->sparse.device_address,
+-               .size = va_range,
+-            },
+-            .flags = PAN_KMOD_VM_OP_OP_MAP_SPARSE,
+-         };
++         for (unsigned plane = 0; plane < image->plane_count; plane++) {
++            panvk_image_plane_bind_addr(dev, &image->planes[plane],
++                                        image->sparse.device_address);
++         }
+ 
+-         int ret = pan_kmod_vm_bind(dev->kmod.vm, PAN_KMOD_VM_OP_MODE_IMMEDIATE,
+-                                    &map, 1);
+-         if (ret) {
+-            result = panvk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+-            goto err_free_va;
++         if ((image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT) ||
++             PANVK_DEBUG(FORCE_BLACKHOLE)) {
++            /* Map last so that we don't have a possibility of getting any more
++             * errors, in which case we'd have to unmap.
++             */
++            struct pan_kmod_vm_op map = {
++               .type = PAN_KMOD_VM_OP_TYPE_MAP,
++               .va = {
++                  .start = image->sparse.device_address,
++                  .size = va_range,
++               },
++               .flags = PAN_KMOD_VM_OP_OP_MAP_SPARSE,
++            };
++
++            int ret = pan_kmod_vm_bind(dev->kmod.vm, PAN_KMOD_VM_OP_MODE_IMMEDIATE,
++                                       &map, 1);
++            if (ret) {
++               result = panvk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++               goto err_free_va;
++            }
+          }
+       }
+    }
+@@ -920,18 +935,23 @@ panvk_DestroyImage(VkDevice _device, VkImage _image,
+                                    image->sparse.device_address, va_range,
+                                    VK_DEVICE_ADDRESS_BINDING_TYPE_UNBIND_EXT);
+ 
+-      struct pan_kmod_vm_op unmap = {
+-         .type = PAN_KMOD_VM_OP_TYPE_UNMAP,
+-         .va = {
+-            .start = image->sparse.device_address,
+-            .size = va_range,
+-         },
+-      };
+-      ASSERTED int ret = pan_kmod_vm_bind(
+-         device->kmod.vm, PAN_KMOD_VM_OP_MODE_IMMEDIATE, &unmap, 1);
+-      assert(!ret);
++      if (image->sparse.kbase_sparse) {
++         pan_kmod_kbase_sparse_destroy(device->kmod.dev,
++                                       image->sparse.kbase_sparse);
++      } else {
++         struct pan_kmod_vm_op unmap = {
++            .type = PAN_KMOD_VM_OP_TYPE_UNMAP,
++            .va = {
++               .start = image->sparse.device_address,
++               .size = va_range,
++            },
++         };
++         ASSERTED int ret = pan_kmod_vm_bind(
++            device->kmod.vm, PAN_KMOD_VM_OP_MODE_IMMEDIATE, &unmap, 1);
++         assert(!ret);
+ 
+-      panvk_as_free(device, image->sparse.device_address, va_range);
++         panvk_as_free(device, image->sparse.device_address, va_range);
++      }
+    } else {
+       panvk_image_report_binding(device, image,
+                                  VK_DEVICE_ADDRESS_BINDING_TYPE_UNBIND_EXT);
+diff --git a/src/panfrost/vulkan/panvk_image.h b/src/panfrost/vulkan/panvk_image.h
+index 0e0ae51..84632cd 100644
+--- a/src/panfrost/vulkan/panvk_image.h
++++ b/src/panfrost/vulkan/panvk_image.h
+@@ -42,6 +42,7 @@ struct panvk_image {
+ 
+    struct {
+       VkDeviceAddress device_address;
++      void *kbase_sparse;
+    } sparse;
+ 
+    uint8_t plane_count;
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index 3a03eef..40c9cd9 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -328,7 +328,7 @@ panvk_per_arch(get_physical_device_features)(
+    /* Sparse binding and capture/replay need the VA under our control (VM_BIND); kbase assigns
+     * every VA itself. */
+    const bool kbase = pan_kmod_dev_is_kbase(device->kmod.dev);
+-   bool has_sparse = PAN_ARCH >= 10 && !kbase;
++   bool has_sparse = PAN_ARCH >= 10;
+ 
+    *features = (struct vk_features){
+       /* Vulkan 1.0 */
+-- 
+2.55.0
+

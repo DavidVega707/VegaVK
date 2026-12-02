@@ -1,0 +1,25 @@
+From 0b3d7e4d08bdf5d1328b751e38048a60f3aae106 Mon Sep 17 00:00:00 2001
+From: DavidVega707 <71233090+DavidVega707@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 16:07:49 -0600
+Subject: [PATCH 07/19] v1.0.6-exp: enable extendedDynamicState3PolygonMode
+
+---
+ src/panfrost/vulkan/panvk_vX_physical_device.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index bbda019..5e48adf 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -587,7 +587,7 @@ panvk_per_arch(get_physical_device_features)(
+       /* VK_EXT_extended_dynamic_state3 */
+       .extendedDynamicState3TessellationDomainOrigin = false,
+       .extendedDynamicState3DepthClampEnable = true,
+-      .extendedDynamicState3PolygonMode = false,
++      .extendedDynamicState3PolygonMode = true,
+       .extendedDynamicState3RasterizationSamples = true,
+       .extendedDynamicState3SampleMask = true,
+       .extendedDynamicState3AlphaToCoverageEnable = true,
+-- 
+2.55.0
+

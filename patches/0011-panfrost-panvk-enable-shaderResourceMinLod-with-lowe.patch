@@ -1,0 +1,39 @@
+From 52a5ba4b79f5cff40d0340ad8e8b2f1426e5ca51 Mon Sep 17 00:00:00 2001
+From: DavidVega707 <71233090+DavidVega707@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 01:07:01 -0600
+Subject: [PATCH 11/19] panfrost/panvk: enable shaderResourceMinLod with
+ lower_txd_clamp
+
+---
+ src/panfrost/compiler/pan_compiler.c           | 1 +
+ src/panfrost/vulkan/panvk_vX_physical_device.c | 2 +-
+ 2 files changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/src/panfrost/compiler/pan_compiler.c b/src/panfrost/compiler/pan_compiler.c
+index bd3ebab..76dfd1c 100644
+--- a/src/panfrost/compiler/pan_compiler.c
++++ b/src/panfrost/compiler/pan_compiler.c
+@@ -170,6 +170,7 @@ pan_preprocess_nir(nir_shader *nir, unsigned arch)
+       .lower_tg4_broadcom_swizzle = true,
+       .lower_txd = arch < 6,
+       .lower_txd_cube_map = true,
++      .lower_txd_clamp = true,
+       .lower_invalid_implicit_lod = true,
+    };
+ 
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index 450d797..127827f 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -398,7 +398,7 @@ panvk_per_arch(get_physical_device_features)(
+       .shaderInt64 = true,
+       .shaderInt16 = true,
+       .shaderResourceResidency = false,
+-      .shaderResourceMinLod = false,
++      .shaderResourceMinLod = true,
+       .sparseBinding = has_sparse,
+       .sparseResidencyBuffer = has_sparse,
+       .sparseResidencyImage2D = has_sparse,
+-- 
+2.55.0
+

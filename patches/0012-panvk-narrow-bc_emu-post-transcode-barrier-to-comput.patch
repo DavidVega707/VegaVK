@@ -1,0 +1,53 @@
+From bea4c5a22ede717904f2b6ad833d3ec32d4b36c4 Mon Sep 17 00:00:00 2001
+From: DavidVega707 <71233090+DavidVega707@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 01:07:01 -0600
+Subject: [PATCH 12/19] panvk: narrow bc_emu post-transcode barrier to
+ compute->read
+
+---
+ src/panfrost/vulkan/panvk_vX_cmd_meta.c | 22 +++++++++++++++++++++-
+ 1 file changed, 21 insertions(+), 1 deletion(-)
+
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_meta.c b/src/panfrost/vulkan/panvk_vX_cmd_meta.c
+index a5394d2..b8df196 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_meta.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_meta.c
+@@ -531,6 +531,26 @@ bc_emu_barrier(struct panvk_cmd_buffer *cmdbuf)
+    panvk_per_arch(CmdPipelineBarrier2)(panvk_cmd_buffer_to_handle(cmdbuf), &dep);
+ }
+ 
++static void
++bc_emu_post_barrier(struct panvk_cmd_buffer *cmdbuf)
++{
++   const VkMemoryBarrier2 barrier = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
++      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
++      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
++      .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
++      .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
++                       VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
++                       VK_ACCESS_2_TRANSFER_READ_BIT,
++   };
++   const VkDependencyInfo dep = {
++      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
++      .memoryBarrierCount = 1,
++      .pMemoryBarriers = &barrier,
++   };
++   panvk_per_arch(CmdPipelineBarrier2)(panvk_cmd_buffer_to_handle(cmdbuf), &dep);
++}
++
+ static void
+ bc_emu_transcode(struct panvk_cmd_buffer *cmdbuf, struct panvk_image *img,
+                  const struct bc_emu_region *regions, uint32_t region_count)
+@@ -661,7 +681,7 @@ bc_emu_transcode(struct panvk_cmd_buffer *cmdbuf, struct panvk_image *img,
+       vk_command_buffer_set_error(&cmdbuf->vk, result);
+ 
+    /* The new plane 1 before anything samples it. */
+-   bc_emu_barrier(cmdbuf);
++   bc_emu_post_barrier(cmdbuf);
+ }
+ 
+ /* Every mip level, layer and slice of a linear image, from what its plane 0 holds now. */
+-- 
+2.55.0
+
