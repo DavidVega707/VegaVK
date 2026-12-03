@@ -1,7 +1,7 @@
-From 9da8f35184170cb4f5aca3df6da04af918885a04 Mon Sep 17 00:00:00 2001
+From 66756eae3ff2f05366c8e24c826e25db8da6243d Mon Sep 17 00:00:00 2001
 From: DavidVega707 <71233090+DavidVega707@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 15:53:40 -0600
-Subject: [PATCH 05/19] PanVK G720 mt6899 v1.0.6-exp: 2-partition ASTC 4x4 for
+Subject: [PATCH 05/18] PanVK G720 mt6899 v1.0.6-exp: 2-partition ASTC 4x4 for
  BC2/BC3 gradients (25/25 PASS)
 
 ---

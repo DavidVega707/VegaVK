@@ -49,6 +49,18 @@ This document records the real hardware/kernel issues encountered while building
 ### 1.7 `v1.1.0-kraid` vs `v1.1.0-frontier` in Real Games (Mario Kart 8)
 - **Test Result:** Real-device ADB testing on `0100152000022000` showed `v1.1.0-frontier` outperformed `v1.1.0-kraid` (the heavy `kraid` compute/experimental paths regressed frame pacing), so **`v1.1.0-frontier`** remains the recommended stable branch.
 
+### 1.8 `v1.2.1-stable`: WLS Reuse, Subqueue `active_mask`, Thread-Gating & Internal Fence Wait (`ks_cond`)
+- **Investigation (`wls_breakdown`, `ab_probe`, `p4_nbody_probe` on POCO X7 Pro):**
+  1. **Compute `threads_per_core` vs WLS thrashing:** Raising `threads_per_core` helped non-WLS compute (`bench_compute`: `5.23-6.03 ms` -> `4.37-4.88 ms`, `-17%` to `-28%`), while gating `threads_per_core = MIN2(props->max_threads_per_wg, threads_per_core)` when `shader->info.wls_size != 0` prevented WLS occupancy thrashing.
+  2. **Barrier-serialized WLS reuse & empty subqueue elimination:** Reusing WLS allocations across barrier-serialized dispatches in `panvk_vX_cmd_dispatch.c` / `emit_barrier_csf`, propagating `contains_timestamp_queries` on `CmdExecuteCommands`, skipping `finish_cs` on empty subqueues, and submitting only `active_mask` in `panvk_queue_submit_kbase` eliminated spurious `VT`/`FRAG` ring kicks and reduced per-submit KCPU sync objects from `3` to `1` (`KBASE_FENCE_DEBUG`).
+  3. **Internal CSF wait path (`ks_wait_locked`):** Tracing `ppoll` / `poll` showed `mali_kbase` KCPU `FENCE_SIGNAL` woke `~0.33–1.09 ms` after `kbase_fd` (`kbase_csf_pump` -> `ks_cond`) had already signaled completion. Waiting directly on `ks_cond` (`CLOCK_MONOTONIC`) for internal CSF submissions (retaining lazy `ks_ensure_fd_locked` only for external `sync_file` exports) eliminated 2 `KCPU_QUEUE_ENQUEUE` ioctls per wait and improved `wls_breakdown` `nbody_shared` from `4.72 ms` (`gpu=3.04`) down to `4.18 ms` (`gpu=2.86`).
+  4. **MediaTek GED DVFS observation vs `faux_rc8`:** On `nbody_shared` (`1` or `8` dispatches), `faux_rc8` polls `kbase_fd` directly via `ppoll(kbase_fd, 20ms)` (`wait-gpu = 0.08–0.35 ms`), keeping GPU duty cycle >90% so GED ramps clocks faster (`13.04–13.14 ms` vs `14.36–14.81 ms` on `p4_nbody_probe`), whereas `VegaVK v1.2.1-stable` beats `faux_rc8` on `bench_barriers(200x)` (`1.94–3.27 ms`, `min=1.55`) and avoids spec-unsafe shortcuts.
+- **Verification on Final Binary (`f485f18`, POCO X7 Pro):**
+  - `vk_probe_g720`: **25/25 PASS**
+  - `vk_probe_g720_v2`: **12/12 PASS** (`fails=0`, 2 sparse tests `SKIP`)
+  - `ab_probe` (3 interleaved rounds): `hdr_2160p_basic black_cells=0/144`, `bench_barriers=1.94/2.88/3.27 ms`, `bench_compute=4.42/4.37/4.88 ms`, `bench_tess_vb=10.19/10.34/9.42 ms`
+  - `logcat -s MESA:E panvk:E`: 0 errors.
+
 ---
 
 ## 2. Full Disaster Recovery (Rebuild Everything From Zero)
@@ -60,15 +72,10 @@ If you ever lose your local environment, you can rebuild the exact driver binari
    git clone https://github.com/JimVulkan/mali-panvk.git
    cd mali-panvk
    ```
-2. **Apply all 19 VegaVK patches in order:**
-   - For **`v1.1.0.1-frontier`** (recommended stable): apply `patches/0001-*.patch` through `patches/0018-*.patch`:
-     ```bash
-     git am /path/to/VegaVK/patches/000[1-9]-*.patch /path/to/VegaVK/patches/001[0-8]-*.patch
-     ```
-   - For **`v1.1.0-exp-sparse`** (experimental sparse): apply `0001` through `0019`:
-     ```bash
-     git am /path/to/VegaVK/patches/*.patch
-     ```
+2. **Apply all 18 VegaVK patches in order (`v1.2.1-stable`):**
+   ```bash
+   git am /path/to/VegaVK/patches/*.patch
+   ```
 3. **Configure & build with Android NDK (r27c, API 31) and Meson/Ninja:**
    See [`PLAN_COMPILACION_PANVK_G720_LINUX.md`](PLAN_COMPILACION_PANVK_G720_LINUX.md) for the exact Meson cross-file and flags, then run:
    ```bash

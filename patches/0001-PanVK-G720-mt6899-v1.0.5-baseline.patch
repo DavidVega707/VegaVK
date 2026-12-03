@@ -1,7 +1,7 @@
-From 856b50a5230cb86a5b10ded07b57a22794370e72 Mon Sep 17 00:00:00 2001
-From: DavidVega707 <71233090+DavidVega707@users.noreply.github.com>
+From d5d642dca51bd8b35411416c2757d79eca5e53f5 Mon Sep 17 00:00:00 2001
+From: dcortez <davidvega7u7>
 Date: Sun, 29 Nov 2026 15:33:36 -0600
-Subject: [PATCH 01/19] PanVK G720 mt6899 v1.0.5 baseline
+Subject: [PATCH 01/18] PanVK G720 mt6899 v1.0.5 baseline
 
 ---
  .../gralloc/abi_override/c++/v1/__config_site |  43 +-

@@ -1,0 +1,913 @@
+From f485f18a7e908bf6765e1dc05d57081983a0b63b Mon Sep 17 00:00:00 2001
+From: DavidVega707 <davidvega707@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 19:34:23 -0600
+Subject: [PATCH 18/18] panvk/g720: v1.2.1-stable performance & stability
+ improvements
+
+---
+ .../compiler/bifrost/bi_helper_invocations.c  |   3 +-
+ src/panfrost/genxml/cs_builder.h              |  10 +
+ src/panfrost/lib/kmod/kbase_kmod.c            | 232 ++++++++++++++----
+ src/panfrost/lib/kmod/kbase_kmod.h            |   2 +
+ src/panfrost/lib/pan_props.c                  |   6 +-
+ src/panfrost/lib/pan_props.h                  |   4 +-
+ src/panfrost/vulkan/csf/panvk_cmd_buffer.h    |  36 ++-
+ src/panfrost/vulkan/csf/panvk_queue.h         |   1 +
+ src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c |  14 +-
+ .../vulkan/csf/panvk_vX_cmd_dispatch.c        |  30 ++-
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c   |  35 +--
+ .../vulkan/csf/panvk_vX_exception_handler.c   |  31 +--
+ src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c  |  34 ++-
+ src/panfrost/vulkan/panvk_cmd_pool.c          |   2 +-
+ 14 files changed, 327 insertions(+), 113 deletions(-)
+
+diff --git a/src/panfrost/compiler/bifrost/bi_helper_invocations.c b/src/panfrost/compiler/bifrost/bi_helper_invocations.c
+index e7b32ae..c908d98 100644
+--- a/src/panfrost/compiler/bifrost/bi_helper_invocations.c
++++ b/src/panfrost/compiler/bifrost/bi_helper_invocations.c
+@@ -240,7 +240,8 @@ bi_helper_block_update(BITSET_WORD *deps, bi_block *block)
+ void
+ bi_analyze_helper_requirements(bi_context *ctx)
+ {
+-   BITSET_WORD *deps = calloc(sizeof(BITSET_WORD), ctx->ssa_alloc);
++   BITSET_WORD *deps =
++      calloc(sizeof(BITSET_WORD), BITSET_WORDS(ctx->ssa_alloc));
+ 
+    /* Initialize with the sources of instructions consuming
+     * derivatives and the sources of conditional branch instructions */
+diff --git a/src/panfrost/genxml/cs_builder.h b/src/panfrost/genxml/cs_builder.h
+index a6e754b..b70d70b 100644
+--- a/src/panfrost/genxml/cs_builder.h
++++ b/src/panfrost/genxml/cs_builder.h
+@@ -2638,6 +2638,16 @@ cs_function_start(struct cs_builder *b,
+    return function;
+ }
+ 
++static inline void
++cs_function_dont_restore(struct cs_function *function, struct cs_index reg)
++{
++   assert(reg.type == CS_INDEX_REGISTER);
++   assert(reg.reg + reg.size <= 256);
++
++   for (unsigned i = 0; i < reg.size; i++)
++      BITSET_CLEAR(function->dirty.regs, reg.reg + i);
++}
++
+ #define SAVE_RESTORE_MAX_OPS (256 / 16)
+ 
+ static inline void
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+index e1ea97f..76e3537 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -1272,6 +1272,30 @@ pan_kmod_kbase_sync_attach_csf(const uint32_t *handles, unsigned count, const vo
+    pthread_mutex_unlock(&ks_lock);
+ }
+ 
++void
++pan_kmod_kbase_sync_detach_group(const void *group)
++{
++   pthread_mutex_lock(&ks_lock);
++   for (uint32_t i = 0; i < ks_cap; i++) {
++      if (ks_objs[i].state == KS_SUBMITTED && ks_objs[i].csf_group == group)
++         ks_objs[i].csf_group = NULL;
++   }
++   pthread_mutex_unlock(&ks_lock);
++}
++
++static void
++ks_ensure_fd_locked(struct ks_obj *o)
++{
++   if (o && o->state == KS_SUBMITTED && o->fd < 0 && o->csf_group && o->csf_seq)
++      o->fd = pan_kmod_kbase_csf_fence_fd(
++         (struct pan_kmod_kbase_csf_group *)o->csf_group, o->csf_seq);
++}
++
++struct kbase_csf_dev;
++static struct kbase_csf_dev *ks_group_csf_ref_locked(const void *group);
++static void kbase_csf_dev_unref(struct kbase_csf_dev *c);
++static void kbase_csf_pump(struct kbase_csf_dev *c, bool dbg);
++
+ bool
+ pan_kmod_kbase_sync_csf_wait_seq(const uint32_t *handles, unsigned count, const void *group,
+                                  uint64_t *seq)
+@@ -1310,6 +1334,8 @@ pan_kmod_kbase_sync_merged_fd(const uint32_t *handles, unsigned count)
+       struct ks_obj *o = ks_get(handles[i]);
+       if (o && o->state == KS_SIGNALED)
+          continue;
++      if (o)
++         ks_ensure_fd_locked(o);
+       if (!o || o->state != KS_SUBMITTED || o->fd < 0) {
+          if (fd >= 0)
+             close(fd);
+@@ -1350,6 +1376,9 @@ ks_wait_locked(uint32_t *handles, unsigned n, int64_t timeout_nsec, unsigned fla
+ {
+    const bool all = flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL;
+    const bool available = flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE;
++   bool did_zero_pump = false;
++   bool did_ppoll_stall = false;
++   unsigned prev_done = 0;
+ 
+    for (;;) {
+       unsigned done = 0, first = UINT32_MAX;
+@@ -1375,8 +1404,85 @@ ks_wait_locked(uint32_t *handles, unsigned n, int64_t timeout_nsec, unsigned fla
+             *first_signaled = first == UINT32_MAX ? 0 : first;
+          return 0;
+       }
+-      if (timeout_nsec != INT64_MAX && (uint64_t)timeout_nsec <= ks_now())
++      if (done > prev_done) {
++         prev_done = done;
++         did_ppoll_stall = false;
++      }
++
++      const uint64_t now = ks_now();
++      if (timeout_nsec != INT64_MAX && (uint64_t)timeout_nsec <= now) {
++         if (!available && !did_zero_pump) {
++            struct kbase_csf_dev *csf_dev = NULL;
++            for (unsigned i = 0; i < n && !csf_dev; i++) {
++               struct ks_obj *o = ks_get(handles[i]);
++               if (o && o->state == KS_SUBMITTED && !o->external && o->csf_group)
++                  csf_dev = ks_group_csf_ref_locked(o->csf_group);
++            }
++            if (csf_dev) {
++               did_zero_pump = true;
++               pthread_mutex_unlock(&ks_lock);
++               kbase_csf_pump(csf_dev, false);
++               kbase_csf_dev_unref(csf_dev);
++               pthread_mutex_lock(&ks_lock);
++               continue;
++            }
++         }
+          return -ETIME;
++      }
++
++      if (!available && !did_ppoll_stall) {
++         int poll_fds[16];
++         unsigned nfds = 0;
++         bool has_internal_csf = false;
++
++         for (unsigned i = 0; i < n; i++) {
++            struct ks_obj *o = ks_get(handles[i]);
++            if (!o || o->state != KS_SUBMITTED)
++               continue;
++            if (!o->external) {
++               if (o->csf_group)
++                  has_internal_csf = true;
++               continue;
++            }
++            if (o->fd >= 0 && nfds < ARRAY_SIZE(poll_fds)) {
++               const int dfd = dup(o->fd);
++               if (dfd >= 0) {
++                  poll_fds[nfds++] = dfd;
++                  if (all)
++                     break;
++               }
++            }
++         }
++
++         if (nfds > 0 && !has_internal_csf) {
++            struct pollfd pfds[ARRAY_SIZE(poll_fds)];
++            for (unsigned k = 0; k < nfds; k++)
++               pfds[k] = (struct pollfd){.fd = poll_fds[k], .events = POLLIN};
++
++            struct timespec ts;
++            struct timespec *tsp = NULL;
++            if (timeout_nsec != INT64_MAX) {
++               const uint64_t rem =
++                  (uint64_t)timeout_nsec > now ? (uint64_t)timeout_nsec - now : 0;
++               ts.tv_sec = rem / 1000000000ull;
++               ts.tv_nsec = rem % 1000000000ull;
++               tsp = &ts;
++            }
++
++            pthread_mutex_unlock(&ks_lock);
++            const int pr = ppoll(pfds, nfds, tsp, NULL);
++            for (unsigned k = 0; k < nfds; k++)
++               close(poll_fds[k]);
++            pthread_mutex_lock(&ks_lock);
++            if (pr > 0)
++               did_ppoll_stall = true;
++            continue;
++         }
++         for (unsigned k = 0; k < nfds; k++)
++            close(poll_fds[k]);
++      }
++      did_ppoll_stall = false;
++
+       if (external) {
+          /* An imported sync file signals without telling anyone: look again in a millisecond. */
+          const uint64_t next = MIN2((uint64_t)timeout_nsec, ks_now() + 1000000ull);
+@@ -1427,6 +1533,8 @@ ks_transfer(struct util_sync_provider *p, uint32_t dst, uint64_t dst_point, uint
+    if (d && s && d != s) {
+       ks_set_state(d, s->state, s->fd >= 0 ? dup(s->fd) : -1);
+       d->external = s->external;
++      d->csf_group = s->csf_group;
++      d->csf_seq = s->csf_seq;
+       pthread_cond_broadcast(&ks_cond);
+    }
+    pthread_mutex_unlock(&ks_lock);
+@@ -1442,6 +1550,7 @@ ks_export_sync_file(struct util_sync_provider *p, uint32_t handle, int *out_fd)
+    int ret = ks_wait_locked(&handle, 1, deadline, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE, NULL);
+    struct ks_obj *o = ret ? NULL : ks_get(handle);
+    if (o && o->state == KS_SUBMITTED) {
++      ks_ensure_fd_locked(o);
+       if (o->fd >= 0) {
+          /* The GPU is still at it: hand out the fence-trigger sync file. */
+          *out_fd = dup(o->fd);
+@@ -2389,10 +2498,12 @@ struct pan_kmod_kbase_csf_group {
+ 
+ struct kbase_csf_dev {
+    pthread_mutex_t lock;
++   pthread_mutex_t pump_lock;
+    pthread_cond_t cond;
+    struct list_head groups;
+    pthread_t thread;
+-   bool thread_started, stop;
++   int refs;
++   bool thread_started, stop, dead;
+    /* The KCPU queue the submission fences come from (pan_kmod_kbase_csf_fence_fd). */
+    bool kcpu_created;
+    uint8_t kcpu_id;
+@@ -2509,7 +2620,9 @@ kbase_csf_dev_init(struct kbase_kmod_dev *kdev)
+    struct kbase_csf_dev *c = calloc(1, sizeof(*c));
+    if (!c)
+       return false;
++   c->refs = 1;
+    pthread_mutex_init(&c->lock, NULL);
++   pthread_mutex_init(&c->pump_lock, NULL);
+    pthread_condattr_t attr;
+    pthread_condattr_init(&attr);
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+@@ -2520,6 +2633,28 @@ kbase_csf_dev_init(struct kbase_kmod_dev *kdev)
+    return true;
+ }
+ 
++static struct kbase_csf_dev *
++ks_group_csf_ref_locked(const void *group)
++{
++   const struct pan_kmod_kbase_csf_group *g = group;
++   struct kbase_csf_dev *c = g && g->kdev ? g->kdev->csfq : NULL;
++   if (!c)
++      return NULL;
++   p_atomic_inc(&c->refs);
++   return c;
++}
++
++static void
++kbase_csf_dev_unref(struct kbase_csf_dev *c)
++{
++   if (p_atomic_dec_zero(&c->refs)) {
++      pthread_cond_destroy(&c->cond);
++      pthread_mutex_destroy(&c->pump_lock);
++      pthread_mutex_destroy(&c->lock);
++      free(c);
++   }
++}
++
+ static void
+ kbase_csf_dev_finish(struct kbase_kmod_dev *kdev)
+ {
+@@ -2533,14 +2668,15 @@ kbase_csf_dev_finish(struct kbase_kmod_dev *kdev)
+    pthread_mutex_unlock(&c->lock);
+    if (started)
+       pthread_join(c->thread, NULL);
++   pthread_mutex_lock(&c->lock);
++   c->dead = true;
++   pthread_mutex_unlock(&c->lock);
+    if (c->kcpu_created) {
+       struct kbase_ioctl_kcpu_queue_delete del = {.id = c->kcpu_id};
+       pan_kmod_ioctl(kdev->base.fd, KBASE_IOCTL_KCPU_QUEUE_DELETE, &del);
+    }
+-   pthread_cond_destroy(&c->cond);
+-   pthread_mutex_destroy(&c->lock);
+-   free(c);
+    kdev->csfq = NULL;
++   kbase_csf_dev_unref(c);
+ }
+ 
+ /* SAME_VA memory for the rings and seqnos: the anchor mapping is the GPU VA and the free. */
+@@ -2590,6 +2726,51 @@ kbase_csf_collect(struct pan_kmod_kbase_csf_group *g, struct kbase_csf_sub *out,
+    return n;
+ }
+ 
++static void
++kbase_csf_pump(struct kbase_csf_dev *c, bool dbg)
++{
++   pthread_mutex_lock(&c->pump_lock);
++   /* Collected under the lock, run outside it; done_seq moves only after the callbacks, so
++    * a wait (and a group destroy) returns once the signals are in. */
++   struct kbase_csf_sub fin[64];
++   struct pan_kmod_kbase_csf_group *fin_group[64];
++   bool fin_ok[64];
++   unsigned n = 0;
++   pthread_mutex_lock(&c->lock);
++   if (!c->dead) {
++      list_for_each_entry(struct pan_kmod_kbase_csf_group, g, &c->groups, link) {
++         const unsigned k = kbase_csf_collect(g, fin + n, ARRAY_SIZE(fin) - n);
++         if (dbg && k) {
++            for (unsigned q = 0; q < g->nr_queues; q++)
++               mesa_logi("kbase csf: group %u queue %u done to seqno %" PRIu64 ", error 0x%x",
++                         g->handle, q, (uint64_t)g->seqno[q * 8],
++                         ((volatile uint32_t *)&g->seqno[q * 8])[2]);
++         }
++         for (unsigned i = 0; i < k; i++) {
++            fin_group[n + i] = g;
++            fin_ok[n + i] = !g->faulted;
++         }
++         n += k;
++      }
++   }
++   pthread_mutex_unlock(&c->lock);
++
++   for (unsigned i = 0; i < n; i++) {
++      if (fin[i].indirect_cpu)
++         munmap(fin[i].indirect_cpu, fin[i].indirect_size);
++      if (fin[i].done)
++         fin[i].done(fin[i].data, fin_ok[i]);
++   }
++   if (n) {
++      pthread_mutex_lock(&c->lock);
++      for (unsigned i = 0; i < n; i++)
++         fin_group[i]->done_seq = MAX2(fin_group[i]->done_seq, fin[i].seq);
++      pthread_cond_broadcast(&c->cond);
++      pthread_mutex_unlock(&c->lock);
++   }
++   pthread_mutex_unlock(&c->pump_lock);
++}
++
+ static void *
+ kbase_csf_thread(void *arg)
+ {
+@@ -2612,7 +2793,7 @@ kbase_csf_thread(void *arg)
+       /* The event is a wakeup, not the completion record: the seqnos are. A short timeout
+        * covers an update whose event was consumed before its submission was recorded. */
+       struct pollfd pfd = {.fd = kdev->base.fd, .events = POLLIN};
+-      if (poll(&pfd, 1, busy ? 2 : 50) > 0 && (pfd.revents & POLLIN)) {
++      if (poll(&pfd, 1, busy ? 1 : 50) > 0 && (pfd.revents & POLLIN)) {
+          uint8_t notes[KBASE_CSF_NOTIFICATION_SIZE * 8];
+          const ssize_t got = read(kdev->base.fd, notes, sizeof(notes));
+          for (ssize_t o = 0; o + KBASE_CSF_NOTIFICATION_SIZE <= got;
+@@ -2658,42 +2839,7 @@ kbase_csf_thread(void *arg)
+          pthread_mutex_unlock(&c->lock);
+       }
+ 
+-      /* Collected under the lock, run outside it; done_seq moves only after the callbacks, so
+-       * a wait (and a group destroy) returns once the signals are in. */
+-      struct kbase_csf_sub fin[64];
+-      struct pan_kmod_kbase_csf_group *fin_group[64];
+-      bool fin_ok[64];
+-      unsigned n = 0;
+-      pthread_mutex_lock(&c->lock);
+-      list_for_each_entry(struct pan_kmod_kbase_csf_group, g, &c->groups, link) {
+-         const unsigned k = kbase_csf_collect(g, fin + n, ARRAY_SIZE(fin) - n);
+-         if (dbg && k) {
+-            for (unsigned q = 0; q < g->nr_queues; q++)
+-               mesa_logi("kbase csf: group %u queue %u done to seqno %" PRIu64 ", error 0x%x",
+-                         g->handle, q, (uint64_t)g->seqno[q * 8],
+-                         ((volatile uint32_t *)&g->seqno[q * 8])[2]);
+-         }
+-         for (unsigned i = 0; i < k; i++) {
+-            fin_group[n + i] = g;
+-            fin_ok[n + i] = !g->faulted;
+-         }
+-         n += k;
+-      }
+-      pthread_mutex_unlock(&c->lock);
+-
+-      for (unsigned i = 0; i < n; i++) {
+-         if (fin[i].indirect_cpu)
+-            munmap(fin[i].indirect_cpu, fin[i].indirect_size);
+-         if (fin[i].done)
+-            fin[i].done(fin[i].data, fin_ok[i]);
+-      }
+-      if (n) {
+-         pthread_mutex_lock(&c->lock);
+-         for (unsigned i = 0; i < n; i++)
+-            fin_group[i]->done_seq = MAX2(fin_group[i]->done_seq, fin[i].seq);
+-         pthread_cond_broadcast(&c->cond);
+-         pthread_mutex_unlock(&c->lock);
+-      }
++      kbase_csf_pump(c, dbg);
+    }
+    return NULL;
+ }
+@@ -2844,6 +2990,7 @@ pan_kmod_kbase_csf_group_destroy(struct pan_kmod_kbase_csf_group *g)
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    pan_kmod_kbase_csf_wait(g, 0, (int64_t)now.tv_sec * 1000000000ll + now.tv_nsec +
+                                     5000000000ll);
++   pan_kmod_kbase_sync_detach_group(g);
+ 
+    pthread_mutex_lock(&c->lock);
+    list_del(&g->link);
+@@ -3185,7 +3332,6 @@ pan_kmod_kbase_csf_submit(struct pan_kmod_kbase_csf_group *g,
+       kbase_csf_emit(r, cs_ins(CS_OP_MOVE48, (A << 48) | (g->seq_va + q * 64)));
+       kbase_csf_emit(r, cs_ins(CS_OP_MOVE48, (V << 48) | 1));
+       kbase_csf_emit(r, cs_ins(CS_OP_SYNC_ADD64, (A << 40) | (V << 32) | 1u)); /* propagate */
+-      kbase_csf_emit(r, cs_ins(CS_OP_WAIT, 0));
+       /* Up to the next cache line with NOPs, as panthor pads its jobs: the command frontend's
+        * prefetcher reads whole 64-byte lines, and the part of a line written after it read the
+        * line is never seen. Measured on the Mali-G720: a submission whose first instructions
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.h b/src/panfrost/lib/kmod/kbase_kmod.h
+index 7fd6ee0..66488d0 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.h
++++ b/src/panfrost/lib/kmod/kbase_kmod.h
+@@ -111,6 +111,8 @@ int pan_kmod_kbase_sync_merged_fd(const uint32_t *handles, unsigned count);
+ /* Records that handles are signaled by submission seq of a CSF group. */
+ void pan_kmod_kbase_sync_attach_csf(const uint32_t *handles, unsigned count, const void *group,
+                                     uint64_t seq);
++/* Detaches any pending sync objects referencing group before group teardown. */
++void pan_kmod_kbase_sync_detach_group(const void *group);
+ /* True when every handle is signaled or pending on a submission of group; *seq is the latest of
+  * those (0 for none), which a submission on the group can wait for on the GPU. */
+ bool pan_kmod_kbase_sync_csf_wait_seq(const uint32_t *handles, unsigned count, const void *group,
+diff --git a/src/panfrost/lib/pan_props.c b/src/panfrost/lib/pan_props.c
+index 5104376..4d7a024 100644
+--- a/src/panfrost/lib/pan_props.c
++++ b/src/panfrost/lib/pan_props.c
+@@ -61,8 +61,8 @@ pan_query_thread_tls_alloc(const struct pan_kmod_dev_props *props)
+ }
+ 
+ unsigned
+-pan_compute_max_thread_count(const struct pan_kmod_dev_props *props,
+-                             unsigned work_reg_count)
++pan_compute_max_threads_per_core(const struct pan_kmod_dev_props *props,
++                                 unsigned work_reg_count)
+ {
+    unsigned aligned_reg_count;
+ 
+@@ -76,7 +76,7 @@ pan_compute_max_thread_count(const struct pan_kmod_dev_props *props,
+       aligned_reg_count = work_reg_count <= 32 ? 32 : 64;
+    }
+ 
+-   return MIN3(props->max_threads_per_wg, props->max_threads_per_core,
++   return MIN2(props->max_threads_per_core,
+                props->num_registers_per_core / aligned_reg_count);
+ }
+ 
+diff --git a/src/panfrost/lib/pan_props.h b/src/panfrost/lib/pan_props.h
+index acdb155..a61d035 100644
+--- a/src/panfrost/lib/pan_props.h
++++ b/src/panfrost/lib/pan_props.h
+@@ -77,8 +77,8 @@ uint64_t pan_clamp_to_usable_va_range(const struct pan_kmod_dev *dev,
+ uint64_t pan_choose_gpu_va_alignment(const struct pan_kmod_vm *vm,
+                                      uint64_t size);
+ 
+-unsigned pan_compute_max_thread_count(const struct pan_kmod_dev_props *props,
+-                                      unsigned work_reg_count);
++unsigned pan_compute_max_threads_per_core(const struct pan_kmod_dev_props *props,
++                                          unsigned work_reg_count);
+ 
+ static inline unsigned
+ pan_max_effective_tile_size(unsigned arch)
+diff --git a/src/panfrost/vulkan/csf/panvk_cmd_buffer.h b/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
+index 651c6ef..a3cd423 100644
+--- a/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
++++ b/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
+@@ -112,6 +112,21 @@ get_tiler_oom_handler_idx(bool has_zs_ext, uint32_t rt_count)
+    return idx;
+ }
+ 
++static inline uint32_t
++get_fbd_tag(bool has_zs_ext, uint32_t rt_count)
++{
++#if PAN_ARCH >= 14
++   return 0;
++#else
++   struct mali_framebuffer_pointer_packed tag;
++   pan_pack(&tag, FRAMEBUFFER_POINTER, cfg) {
++      cfg.zs_crc_extension_present = has_zs_ext;
++      cfg.render_target_count = rt_count;
++   }
++   return tag.opaque[0];
++#endif
++}
++
+ static inline uint32_t
+ get_fbd_size(bool has_zs_ext, uint32_t rt_count)
+ {
+@@ -177,8 +192,10 @@ struct panvk_cs_subqueue_context {
+       uint32_t counter;
+       /* Base pointer to regular FBD for layer 0 */
+       uint64_t layer_fbd_ptr;
+-      /* Pointer to scratch FBD used in the event of IR */
++      /* Pointer to scratch FBD used for FIRST|MIDDLE IR. */
+       uint64_t ir_scratch_fbd_ptr;
++      /* Base of the LAST pass FBD array. */
++      uint64_t ir_final_fbds;
+       /* FBD+DBD+RTDs IR descs to be copied to the scratch FBD when
+        * IR is triggered.
+        */
+@@ -541,6 +558,11 @@ struct panvk_tls_state {
+    struct pan_ptr empty_desc;
+    struct pan_tls_info info;
+    unsigned max_wg_count;
++   struct {
++      uint64_t ptr;
++      unsigned size;
++      bool busy;
++   } wls;
+    /* The device's thread stacks desc points at once the command buffer has ended: a reference,
+     * dropped when the command buffer is reset. */
+    struct panvk_priv_bo *stacks;
+@@ -881,10 +903,14 @@ panvk_per_arch(calculate_task_axis_and_increment)(
+    unsigned *task_axis, unsigned *task_increment)
+ {
+    /* Pick the task_axis and task_increment to maximize thread
+-    * utilization. */
++    * utilization. Dispatches with workgroup local storage keep the
++    * max_threads_per_wg occupancy cap so small workgroups do not double
++    * per-task WLS contention and cache thrashing. */
+    const struct pan_kmod_dev_props *props = &phys_dev->kmod.dev->props;
+-   const unsigned max_thread_cnt =
+-      pan_compute_max_thread_count(props, shader->info.work_reg_count);
++   unsigned threads_per_core =
++      pan_compute_max_threads_per_core(props, shader->info.work_reg_count);
++   if (shader->info.wls_size)
++      threads_per_core = MIN2(props->max_threads_per_wg, threads_per_core);
+    const unsigned threads_per_wg = shader->cs.local_size.x *
+                                    shader->cs.local_size.y *
+                                    shader->cs.local_size.z;
+@@ -902,7 +928,7 @@ panvk_per_arch(calculate_task_axis_and_increment)(
+       return;
+    }
+ 
+-   threads_per_task = DIV_ROUND_UP(max_thread_cnt, props->max_tasks_per_core);
++   threads_per_task = DIV_ROUND_UP(threads_per_core, props->max_tasks_per_core);
+ 
+    wgs_per_task = threads_per_task / threads_per_wg;
+    wgs_per_task = CLAMP(wgs_per_task, 1, wgs_per_core);
+diff --git a/src/panfrost/vulkan/csf/panvk_queue.h b/src/panfrost/vulkan/csf/panvk_queue.h
+index d3672c3..c24ecd5 100644
+--- a/src/panfrost/vulkan/csf/panvk_queue.h
++++ b/src/panfrost/vulkan/csf/panvk_queue.h
+@@ -29,6 +29,7 @@ struct panvk_tiler_heap {
+    uint32_t chunk_size;
+    struct panvk_priv_mem desc;
+    struct panvk_priv_mem oom_fbd;
++   struct panvk_priv_mem oom_final_fbds;
+    struct {
+       uint32_t handle;
+       uint64_t dev_addr;
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
+index 66eabe4..b223c40 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
+@@ -350,7 +350,8 @@ panvk_per_arch(EndCommandBuffer)(VkCommandBuffer commandBuffer)
+       cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY &&
+       (cmdbuf->flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) &&
+       cmdbuf->state.contains_timestamp_queries;
+-   if (cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
++   if ((cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
++        cmdbuf->state.contains_timestamp_queries) ||
+        unlikely(sim_use_sec_with_ts))
+       finish_queries(cmdbuf);
+ 
+@@ -363,7 +364,7 @@ panvk_per_arch(EndCommandBuffer)(VkCommandBuffer commandBuffer)
+       if (!cs_is_valid(b)) {
+          vk_command_buffer_set_error(&cmdbuf->vk,
+                                      VK_ERROR_OUT_OF_DEVICE_MEMORY);
+-      } else {
++      } else if (!cs_is_empty(b)) {
+          finish_cs(cmdbuf, i, idle[i]);
+       }
+    }
+@@ -858,6 +859,12 @@ emit_barrier_csf(struct panvk_cmd_buffer *cmdbuf, struct panvk_cs_deps deps)
+       deps.dst[PANVK_SUBQUEUE_FRAGMENT].wait_subqueue_mask == 0 &&
+       !cmdbuf->state.cond_render.enabled &&
+       !cmdbuf->state.cond_render.inherited;
++
++   if (deps.src[PANVK_SUBQUEUE_COMPUTE].wait_sb_mask == dev->csf.sb.all_iters_mask &&
++       !deps.dst[PANVK_SUBQUEUE_COMPUTE].conditional &&
++       !cmdbuf->state.cond_render.enabled &&
++       !cmdbuf->state.cond_render.inherited)
++      cmdbuf->state.tls.wls.busy = false;
+ }
+ 
+ void
+@@ -1278,6 +1285,9 @@ panvk_per_arch(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
+    for (uint32_t i = 0; i < commandBufferCount; i++) {
+       VK_FROM_HANDLE(panvk_cmd_buffer, secondary, pCommandBuffers[i]);
+ 
++      if (secondary->state.contains_timestamp_queries)
++         primary->state.contains_timestamp_queries = true;
++
+       if (secondary->state.uses_poly_heap) {
+          VkResult result = panvk_per_arch(cmd_init_poly_heap)(primary);
+          if (result != VK_SUCCESS) {
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_dispatch.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_dispatch.c
+index 2cc81ac..9bd7086 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_dispatch.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_dispatch.c
+@@ -177,15 +177,27 @@ panvk_per_arch(cmd_dispatch_prepare_tls)(
+       unsigned wls_total_size = pan_calc_total_wls_size(
+          tlsinfo.wls.size, tlsinfo.wls.instances, core_id_range);
+ 
+-      /* TODO: Reuse WLS allocation for all dispatch commands in the command
+-       * buffer, similar to what we do for TLS in draw. As WLS size (and
+-       * instance count) might differ significantly between dispatch commands,
+-       * rather than track a single maximum size, we might want to consider
+-       * multiple allocations for different size buckets. */
+-      tlsinfo.wls.ptr =
+-         panvk_cmd_alloc_dev_mem(cmdbuf, tls, wls_total_size, 4096).gpu;
+-      if (!tlsinfo.wls.ptr)
+-         return 0;
++      const bool can_reuse =
++         !(cmdbuf->flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) &&
++         !cmdbuf->state.tls.wls.busy &&
++         cmdbuf->state.tls.wls.size >= wls_total_size &&
++         cmdbuf->state.tls.wls.ptr != 0;
++
++      if (can_reuse) {
++         tlsinfo.wls.ptr = cmdbuf->state.tls.wls.ptr;
++      } else {
++         tlsinfo.wls.ptr =
++            panvk_cmd_alloc_dev_mem(cmdbuf, tls, wls_total_size, 4096).gpu;
++         if (!tlsinfo.wls.ptr)
++            return 0;
++
++         if (wls_total_size >= cmdbuf->state.tls.wls.size) {
++            cmdbuf->state.tls.wls.ptr = tlsinfo.wls.ptr;
++            cmdbuf->state.tls.wls.size = wls_total_size;
++         }
++      }
++
++      cmdbuf->state.tls.wls.busy = true;
+    }
+ 
+    cmdbuf->state.tls.info.tls.size =
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index 022c3a6..08d317a 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -5741,17 +5741,8 @@ wait_finish_tiling(struct panvk_cmd_buffer *cmdbuf)
+                            vt_sync_addr);
+ }
+ 
+-static uint32_t
+-calc_tiler_oom_handler_idx(struct panvk_cmd_buffer *cmdbuf)
+-{
+-   const struct pan_fb_layout *fb = &cmdbuf->state.gfx.render.fb.layout;
+-   const bool has_zs_crc_ext = render_needs_zs_crc_ext(cmdbuf);
+-
+-   return get_tiler_oom_handler_idx(has_zs_crc_ext, fb->rt_count);
+-}
+-
+ static void
+-setup_tiler_oom_ctx(struct panvk_cmd_buffer *cmdbuf)
++setup_tiler_oom_ctx(struct panvk_cmd_buffer *cmdbuf, uint32_t fbd_tag)
+ {
+    struct panvk_rendering_state *render = &cmdbuf->state.gfx.render;
+    struct cs_builder *b = panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_FRAGMENT);
+@@ -5765,21 +5756,8 @@ setup_tiler_oom_ctx(struct panvk_cmd_buffer *cmdbuf)
+               TILER_OOM_CTX_FIELD_OFFSET(counter));
+ 
+    struct cs_index fbd_ptr_reg = cs_scratch_reg64(b, 6);
+-#if PAN_ARCH >= 14
+-   cs_add_imm64(b, fbd_ptr_reg, cs_sr_reg64(b, FRAGMENT, FBD_POINTER), 0);
+-#else
+-   const struct pan_fb_layout *fb = &render->fb.layout;
+-   const bool has_zs_crc_ext = render_needs_zs_crc_ext(cmdbuf);
+-
+-   struct mali_framebuffer_pointer_packed fb_tag;
+-   pan_pack(&fb_tag, FRAMEBUFFER_POINTER, cfg) {
+-      cfg.zs_crc_extension_present = has_zs_crc_ext;
+-      cfg.render_target_count = fb->rt_count;
+-   }
+-
+    cs_add_imm64(b, fbd_ptr_reg, cs_sr_reg64(b, FRAGMENT, FBD_POINTER),
+-                -(int32_t)fb_tag.opaque[0]);
+-#endif
++                -(int32_t)fbd_tag);
+ 
+    /* The OOM handler may use both spill and final stores. Preserve every
+     * possible CRC state address so the first IR invocation can invalidate them
+@@ -5980,7 +5958,10 @@ issue_fragment_jobs(struct panvk_cmd_buffer *cmdbuf)
+     * not needed (AKA RUN_FRAGMENT used for clears), because then the FBD
+     * descriptors are constant (no need to patch them at runtime). */
+    bool free_render_descs = simul_use && needs_tiling;
+-   uint32_t fbd_sz = calc_fbd_size(cmdbuf);
++   const bool has_zs_ext = render_needs_zs_crc_ext(cmdbuf);
++   const uint32_t rt_count = cmdbuf->state.gfx.render.fb.layout.rt_count;
++   const uint32_t fbd_sz = get_fbd_size(has_zs_ext, rt_count);
++   const uint32_t fbd_tag = get_fbd_tag(has_zs_ext, rt_count);
+    uint32_t td_count = 0;
+    if (needs_tiling) {
+       td_count = DIV_ROUND_UP(cmdbuf->state.gfx.render.layer_count,
+@@ -5988,14 +5969,14 @@ issue_fragment_jobs(struct panvk_cmd_buffer *cmdbuf)
+    }
+ 
+    /* Update the Tiler OOM context */
+-   setup_tiler_oom_ctx(cmdbuf);
++   setup_tiler_oom_ctx(cmdbuf, fbd_tag);
+ 
+    /* Enable the oom handler before waiting for the vertex/tiler work.
+     * At this point, the tiler oom context has been set up with the correct
+     * state for this renderpass, so it's safe to enable. */
+    struct cs_index addr_reg = cs_scratch_reg64(b, 0);
+    struct cs_index length_reg = cs_scratch_reg32(b, 2);
+-   uint32_t handler_idx = calc_tiler_oom_handler_idx(cmdbuf);
++   uint32_t handler_idx = get_tiler_oom_handler_idx(has_zs_ext, rt_count);
+    uint64_t handler_addr = dev->tiler_oom.handlers_bo->addr.dev +
+                            handler_idx * dev->tiler_oom.handler_stride;
+    cs_move64_to(b, addr_reg, handler_addr);
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_exception_handler.c b/src/panfrost/vulkan/csf/panvk_vX_exception_handler.c
+index 2a95b47..2cde4d2 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_exception_handler.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_exception_handler.c
+@@ -181,6 +181,7 @@ generate_tiler_oom_handler(struct panvk_device *dev,
+    assert(rt_count >= 1 && rt_count <= MAX_RTS);
+ 
+    const uint32_t fbd_size = get_fbd_size(has_zs_ext, rt_count);
++   const uint32_t fbd_tag = get_fbd_tag(has_zs_ext, rt_count);
+ 
+    const struct drm_panthor_csif_info *csif_info =
+       panthor_kmod_get_csif_props(dev->kmod.dev);
+@@ -207,16 +208,10 @@ generate_tiler_oom_handler(struct panvk_device *dev,
+          offsetof(struct panvk_cs_subqueue_context, debug.tracebuf.cs),
+    };
+ 
+-#if PAN_ARCH < 14
+-   struct mali_framebuffer_pointer_packed fb_tag;
+-   pan_pack(&fb_tag, FRAMEBUFFER_POINTER, cfg) {
+-      cfg.zs_crc_extension_present = has_zs_ext;
+-      cfg.render_target_count = rt_count;
+-   }
+-#endif
+-
+    cs_function_def(&b, &handler, handler_ctx) {
+       struct cs_index subqueue_ctx = cs_subqueue_ctx_reg(&b);
++      struct cs_index fbd_pointer = cs_sr_reg64(&b, FRAGMENT, FBD_POINTER);
++      cs_function_dont_restore(&handler, fbd_pointer);
+ 
+       struct cs_index zero = cs_scratch_reg64(&b, 0);
+       /* Have flush_id read part of the double zero register */
+@@ -278,8 +273,7 @@ generate_tiler_oom_handler(struct panvk_device *dev,
+                                 MALI_TILE_RENDER_ORDER_Z_ORDER);
+ #else
+          /* Set FBD pointer to the scratch fbd */
+-         cs_add_imm64(&b, cs_sr_reg64(&b, FRAGMENT, FBD_POINTER),
+-                      scratch_fbd_ptr_reg, fb_tag.opaque[0]);
++         cs_add_imm64(&b, fbd_pointer, scratch_fbd_ptr_reg, fbd_tag);
+          cs_trace_run_fragment(&b, &tracing_ctx, run_fragment_regs, false,
+                                MALI_TILE_RENDER_ORDER_Z_ORDER);
+ #endif
+@@ -311,12 +305,17 @@ generate_tiler_oom_handler(struct panvk_device *dev,
+          cs_add_imm32(&b, td_count, td_count, -1);
+       }
+ 
+-      /* If this is the first IR call, we need to patch the regular FBD
+-       * to use the last IR config.
+-       */
++      /* Leave the LAST-pass array base in FBD_POINTER on every OOM. */
++      cs_load64_to(&b, fbd_pointer, subqueue_ctx,
++                   TILER_OOM_CTX_FIELD_OFFSET(ir_final_fbds));
++
++      /* On the first OOM, prepare the final FBD for each enabled layer. */
+       cs_if(&b, MALI_CS_CONDITION_EQUAL, ir_count) {
++         struct cs_index final_fbd_ptr = cs_scratch_reg64(&b, 10);
++
+          invalidate_crc_addrs_from_oom_ctx(&b, subqueue_ctx);
+ 
++         cs_add_imm64(&b, final_fbd_ptr, fbd_pointer, 0);
+          cs_load64_to(&b, current_fbd_ptr_reg, subqueue_ctx,
+                       TILER_OOM_CTX_FIELD_OFFSET(layer_fbd_ptr));
+          cs_load64_to(&b, ir_descs_ptr, subqueue_ctx,
+@@ -331,14 +330,18 @@ generate_tiler_oom_handler(struct panvk_device *dev,
+              * last IR config.
+              */
+             copy_fbd(&b, has_zs_ext, rt_count, current_fbd_ptr_reg,
+-                     ir_descs_ptr, current_fbd_ptr_reg);
++                     ir_descs_ptr, final_fbd_ptr);
+ 
++            cs_add_imm64(&b, final_fbd_ptr, final_fbd_ptr, fbd_size);
+             cs_add_imm64(&b, current_fbd_ptr_reg, current_fbd_ptr_reg,
+                          fbd_size);
+             cs_add_imm64(&b, ir_descs_ptr, ir_descs_ptr, fbd_size);
+          }
+       }
+ 
++      if (fbd_tag)
++         cs_add_imm64(&b, fbd_pointer, fbd_pointer, fbd_tag);
++
+       /* Increment IR counter */
+       cs_add_imm32(&b, ir_count, ir_count, 1);
+       cs_store32(&b, ir_count, subqueue_ctx,
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+index d270a9d..e77f3f9 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+@@ -516,6 +516,8 @@ init_subqueue(struct panvk_gpu_queue *queue, enum panvk_subqueue_id subqueue)
+           */
+          cs_ctx->tiler_oom_ctx.ir_scratch_fbd_ptr =
+             panvk_priv_mem_dev_addr(queue->tiler_heap.oom_fbd);
++         cs_ctx->tiler_oom_ctx.ir_final_fbds =
++            panvk_priv_mem_dev_addr(queue->tiler_heap.oom_final_fbds);
+       }
+    }
+ 
+@@ -828,10 +830,19 @@ init_tiler(struct panvk_gpu_queue *queue)
+       goto err_free_desc;
+    }
+ 
++   alloc_info.size *= MAX_FRAMEBUFFER_LAYERS;
++   tiler_heap->oom_final_fbds =
++      panvk_pool_alloc_mem(&dev->mempools.rw, alloc_info);
++   if (!panvk_priv_mem_check_alloc(tiler_heap->oom_final_fbds)) {
++      result = panvk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
++                            "Failed to allocate final IR pass FBDs");
++      goto err_free_desc;
++   }
++
+    if (pan_kmod_dev_is_kbase(dev->kmod.dev)) {
+       static uint32_t init_v, max_v;
+       if (!p_atomic_read(&max_v)) {
+-         uint32_t i = MIN2(phys_dev->csf.tiler.initial_chunks, 4);
++         uint32_t i = MIN2(phys_dev->csf.tiler.initial_chunks, 5);
+          uint32_t m = MAX2(phys_dev->csf.tiler.max_chunks, 200);
+          const char *e = os_get_option("PANVK_KBASE_HEAP_CHUNKS");
+          if (e && e[0]) {
+@@ -903,6 +914,7 @@ init_tiler(struct panvk_gpu_queue *queue)
+ err_free_desc:
+    panvk_pool_free_mem(&tiler_heap->desc);
+    panvk_pool_free_mem(&tiler_heap->oom_fbd);
++   panvk_pool_free_mem(&tiler_heap->oom_final_fbds);
+    return result;
+ }
+ 
+@@ -925,6 +937,7 @@ cleanup_tiler(struct panvk_gpu_queue *queue)
+ 
+    panvk_pool_free_mem(&tiler_heap->desc);
+    panvk_pool_free_mem(&tiler_heap->oom_fbd);
++   panvk_pool_free_mem(&tiler_heap->oom_final_fbds);
+ }
+ 
+ struct panvk_queue_submit {
+@@ -1652,6 +1665,7 @@ panvk_queue_submit_kbase(struct panvk_gpu_queue *queue, struct vk_queue_submit *
+       }
+    }
+ 
++   uint32_t active_mask = 0;
+    for (uint32_t i = 0; i < nr_cmdbufs; i++) {
+       struct panvk_cmd_buffer *cmdbuf = cmdbufs[i];
+       for (uint32_t j = 0; j < PANVK_SUBQUEUE_COUNT; j++) {
+@@ -1664,6 +1678,7 @@ panvk_queue_submit_kbase(struct panvk_gpu_queue *queue, struct vk_queue_submit *
+             .size = cs_root_chunk_size(b),
+             .addr = cs_root_chunk_gpu_addr(b),
+          };
++         active_mask |= BITFIELD_BIT(j);
+       }
+    }
+ 
+@@ -1681,9 +1696,11 @@ panvk_queue_submit_kbase(struct panvk_gpu_queue *queue, struct vk_queue_submit *
+    uint32_t prior_waits[PAN_KMOD_KBASE_CSF_MAX_QUEUES] = {0};
+    prior_waits[PANVK_SUBQUEUE_VERTEX_TILER] = BITFIELD_BIT(PANVK_SUBQUEUE_COMPUTE);
+ 
++   const uint32_t submit_mask =
++      active_mask ? active_mask : BITFIELD_MASK(PANVK_SUBQUEUE_COUNT);
+    const uint64_t seq =
+       pan_kmod_kbase_csf_submit(queue->kbase_group, calls, nr_calls,
+-                                BITFIELD_MASK(PANVK_SUBQUEUE_COUNT), wait_seq, prior_waits,
++                                submit_mask, wait_seq, prior_waits,
+                                 panvk_kbase_csf_done, d);
+    free(calls);
+    if (cmdbufs != stack_cmdbufs)
+@@ -1700,14 +1717,19 @@ panvk_queue_submit_kbase(struct panvk_gpu_queue *queue, struct vk_queue_submit *
+     * hands the wait to whoever consumes it instead of blocking the CPU here. d may already be
+     * freed by the event thread: the handles come from the submit info. */
+    if (vk_submit->signal_count) {
++      static int eager_fence = -1;
++      if (unlikely(eager_fence < 0))
++         eager_fence = debug_get_bool_option("PANVK_LAZYFENCE_OFF", false);
+       uint32_t handles[vk_submit->signal_count];
+       for (uint32_t i = 0; i < vk_submit->signal_count; i++)
+          handles[i] = vk_sync_as_drm_syncobj(vk_submit->signals[i].sync)->syncobj;
+       pan_kmod_kbase_sync_attach_csf(handles, vk_submit->signal_count, queue->kbase_group, seq);
+-      const int fd = pan_kmod_kbase_csf_fence_fd(queue->kbase_group, seq);
+-      if (fd >= 0) {
+-         pan_kmod_kbase_sync_attach_fd(handles, vk_submit->signal_count, fd);
+-         close(fd);
++      if (eager_fence) {
++         const int fd = pan_kmod_kbase_csf_fence_fd(queue->kbase_group, seq);
++         if (fd >= 0) {
++            pan_kmod_kbase_sync_attach_fd(handles, vk_submit->signal_count, fd);
++            close(fd);
++         }
+       }
+    }
+ 
+diff --git a/src/panfrost/vulkan/panvk_cmd_pool.c b/src/panfrost/vulkan/panvk_cmd_pool.c
+index 4ae3f91..1af2644 100644
+--- a/src/panfrost/vulkan/panvk_cmd_pool.c
++++ b/src/panfrost/vulkan/panvk_cmd_pool.c
+@@ -96,7 +96,7 @@ panvk_cmd_pool_autotrim_enabled(struct panvk_device *dev)
+ {
+    static int v = -1;
+    if (v < 0)
+-      v = debug_get_bool_option("PANVK_CMD_POOL_AUTOTRIM", true);
++      v = debug_get_bool_option("PANVK_CMD_POOL_AUTOTRIM", false);
+    const struct panvk_physical_device *pdev =
+       to_panvk_physical_device(dev->vk.physical);
+    return v && pan_arch(pdev->kmod.dev->props.gpu_id) >= 10;
+-- 
+2.55.0
+

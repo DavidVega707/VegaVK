@@ -1,7 +1,7 @@
-From 35847c00dbc4f4f5dcf2c798d2db3afc2f0d16fa Mon Sep 17 00:00:00 2001
+From bf0402fd0ede4e86803df7fcfbaa09725fc46364 Mon Sep 17 00:00:00 2001
 From: DavidVega707 <71233090+DavidVega707@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 01:11:26 -0600
-Subject: [PATCH 13/19] panfrost/panvk: emulate float32 atomic add/min/max via
+Subject: [PATCH 11/18] panfrost/panvk: emulate float32 atomic add/min/max via
  nir_lower_atomics
 
 ---

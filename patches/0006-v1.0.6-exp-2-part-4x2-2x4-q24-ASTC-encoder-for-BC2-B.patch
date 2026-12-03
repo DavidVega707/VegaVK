@@ -1,7 +1,7 @@
-From f1493562ad1d448b7d47c6b680f692cf6a8b8ceb Mon Sep 17 00:00:00 2001
+From dfd17b268a34ec1f358aabb1a6e35d3e4b87646e Mon Sep 17 00:00:00 2001
 From: DavidVega707 <71233090+DavidVega707@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 16:31:10 -0600
-Subject: [PATCH 08/19] v1.0.6-exp: 2-part 4x2/2x4 q24 ASTC encoder for BC2/BC3
+Subject: [PATCH 06/18] v1.0.6-exp: 2-part 4x2/2x4 q24 ASTC encoder for BC2/BC3
  gradients (<=2/255 err)
 
 ---

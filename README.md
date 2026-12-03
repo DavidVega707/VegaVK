@@ -13,7 +13,8 @@ Download the ready-to-use driver ZIPs from the **[Releases](../../releases)** pa
 
 | Package | Branch / Tag | Status | Highlights |
 | :--- | :--- | :--- | :--- |
-| **`VegaVK-G720-mt6899-v1.2.0-frontier.zip`** | `v1.2.0-frontier` | **Latest / Recommended** | `v1.1.1-frontier` + NeeKinG CSF RO-L1 barrier elision (`Opt A/C`), per-RT FP16 color export (`Opt B`), `fpow→fmul`, UBO `CSE` vectorization, `QueueSignalReleaseImageANDROID` & MRT `BLEND` RA fixes |
+| **`VegaVK-G720-mt6899-v1.2.1-stable.zip`** | `v1.2.1-stable` | **Latest / Recommended** | `v1.2.0-frontier` + `threads_per_core` WLS gating, barrier-serialized WLS reuse, subqueue `active_mask`, `contains_timestamp_queries` skip, `ks_cond` internal CSF wait (`-17%` to `-28%` compute vs `v1.2.0`), zero `MESA:E` errors |
+| **`VegaVK-G720-mt6899-v1.2.0-frontier.zip`** | `v1.2.0-frontier` | **Frontier** | `v1.1.1-frontier` + NeeKinG CSF RO-L1 barrier elision (`Opt A/C`), per-RT FP16 color export (`Opt B`), `fpow→fmul`, UBO `CSE` vectorization, `QueueSignalReleaseImageANDROID` & MRT `BLEND` RA fixes |
 | **`VegaVK-G720-mt6899-v1.1.1-frontier.zip`** | `v1.1.1-frontier` | **Fast Frontier** | `v1.0.6.5` fast register-allocation baseline + `inheritedQueries`, `depthBounds`, `>512` CS buffers, `shaderFloat64`, `VK_EXT_shader_object`, `f32` atomics, `minLod`, 2-part BC2/BC3 ASTC |
 | **`VegaVK-G720-mt6899-v1.1.0.1-frontier.zip`** | `v1.1.0-frontier` | **Stable** | Full frontier feature set + `inheritedQueries` (`occlusion` + `pipelineStatistics`) + `depthBounds` + `>512` CSF indirect CS buffers |
 | **`VegaVK-G720-mt6899-v1.1.0-exp-sparse.zip`** | `v1.1.0-exp-sparse` | **Experimental** | Everything in `v1.1.0.1-frontier` + `sparseBinding`, `sparseResidencyBuffer`, `sparseResidencyImage2D` via `KBASE_IOCTL_MEM_ALIAS` |
@@ -70,7 +71,7 @@ Verified directly on `/dev/mali0` (`mali_kbase` CSF 1.0):
 ## Repository Contents
 
 - [`probes/`](probes/) — On-device Vulkan & `mali_kbase` test probes (`vk_probe_g720.c`, `vk_probe_g720_v2.c`, `kbase_sparse_probe.c`).
-- [`patches/`](patches/) — Full clean patch series (`0001`–`0019`) against `JimVulkan/mali-panvk`.
+- [`patches/`](patches/) — Full clean patch series (`0001`–`0018`) against `JimVulkan/mali-panvk`.
 - [`scripts/`](scripts/) — Packaging and report comparison scripts (`package_dual.py`, `compare_reports.py`).
 - [`docs/`](docs/) — Hardware profile (`hardware_mt6899_r49.json`), build guide, and [`ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md) (all bugs, `dmesg` findings, and full rebuild-from-zero instructions).
 - [`NOTICE.txt`](NOTICE.txt) & [`LICENSE`](LICENSE) — MIT license and third-party notices.

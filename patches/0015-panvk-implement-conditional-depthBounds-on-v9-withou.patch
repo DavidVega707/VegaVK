@@ -1,7 +1,7 @@
-From 320bbf3a5f01706bfbabba80bb95e867c3cb02f6 Mon Sep 17 00:00:00 2001
+From d7cb73745fc14ed3a9eb48cae520cd90666827ec Mon Sep 17 00:00:00 2001
 From: DavidVega707 <71233090+DavidVega707@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 22:55:14 -0600
-Subject: [PATCH 17/19] panvk: implement conditional depthBounds on v9+ without
+Subject: [PATCH 15/18] panvk: implement conditional depthBounds on v9+ without
  Early-ZS regression
 
 ---

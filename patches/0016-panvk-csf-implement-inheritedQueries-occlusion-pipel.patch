@@ -1,7 +1,7 @@
-From 0e64839bf219c6eba3cb2db31de051b07a4222a2 Mon Sep 17 00:00:00 2001
+From 86c838bbf4ffbf98eb75fbd0246215f9f86c418d Mon Sep 17 00:00:00 2001
 From: DavidVega707 <71233090+DavidVega707@users.noreply.github.com>
 Date: Tue, 1 Dec 2026 19:40:31 -0600
-Subject: [PATCH 18/19] panvk/csf: implement inheritedQueries (occlusion +
+Subject: [PATCH 16/18] panvk/csf: implement inheritedQueries (occlusion +
  pipelineStatistics)
 
 ---

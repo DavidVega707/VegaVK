@@ -1,7 +1,7 @@
-From bea4c5a22ede717904f2b6ad833d3ec32d4b36c4 Mon Sep 17 00:00:00 2001
+From f8bca78b9802611542f34eddabf118b93cd49cb3 Mon Sep 17 00:00:00 2001
 From: DavidVega707 <71233090+DavidVega707@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 01:07:01 -0600
-Subject: [PATCH 12/19] panvk: narrow bc_emu post-transcode barrier to
+Subject: [PATCH 10/18] panvk: narrow bc_emu post-transcode barrier to
  compute->read
 
 ---

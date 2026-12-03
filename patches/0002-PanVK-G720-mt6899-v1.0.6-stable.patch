@@ -1,7 +1,7 @@
-From 2b8cee2d67e33273a62b1a7eb9cdedddd2439a79 Mon Sep 17 00:00:00 2001
-From: DavidVega707 <71233090+DavidVega707@users.noreply.github.com>
+From 734b85cb8fbb08a82fc86a0e6378046024fe157d Mon Sep 17 00:00:00 2001
+From: dcortez <davidvega7u7>
 Date: Sun, 29 Nov 2026 15:35:51 -0600
-Subject: [PATCH 02/19] PanVK G720 mt6899 v1.0.6 (stable)
+Subject: [PATCH 02/18] PanVK G720 mt6899 v1.0.6 (stable)
 
 ---
  src/panfrost/compiler/pan_compiler.c          |   7 +-

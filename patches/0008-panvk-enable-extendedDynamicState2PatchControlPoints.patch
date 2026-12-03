@@ -1,7 +1,7 @@
-From fb50b99660b41d6dbd704436b481607079dbdffa Mon Sep 17 00:00:00 2001
+From 836b72bc3df4601b110090c7ecbce1e2b266ca45 Mon Sep 17 00:00:00 2001
 From: DavidVega707 <71233090+DavidVega707@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 01:07:01 -0600
-Subject: [PATCH 10/19] panvk: enable extendedDynamicState2PatchControlPoints
+Subject: [PATCH 08/18] panvk: enable extendedDynamicState2PatchControlPoints
 
 ---
  src/panfrost/vulkan/panvk_vX_physical_device.c | 2 +-

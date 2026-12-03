@@ -1,7 +1,7 @@
-From 0b3d7e4d08bdf5d1328b751e38048a60f3aae106 Mon Sep 17 00:00:00 2001
-From: DavidVega707 <71233090+DavidVega707@users.noreply.github.com>
+From 3c8acb5b18409fa7ea8a38e7d68724ca892000dc Mon Sep 17 00:00:00 2001
+From: dcortez <davidvega7u7>
 Date: Sun, 29 Nov 2026 16:07:49 -0600
-Subject: [PATCH 07/19] v1.0.6-exp: enable extendedDynamicState3PolygonMode
+Subject: [PATCH 04/18] v1.0.6-exp: enable extendedDynamicState3PolygonMode
 
 ---
  src/panfrost/vulkan/panvk_vX_physical_device.c | 2 +-

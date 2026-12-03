@@ -1,7 +1,7 @@
-From 22dbdb9294bbb8aa6663159c9cbf2c9aa384c662 Mon Sep 17 00:00:00 2001
+From 0e08e2808baf9b58d66d71c3290254da70b0f299 Mon Sep 17 00:00:00 2001
 From: DavidVega707 <71233090+DavidVega707@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 01:24:09 -0600
-Subject: [PATCH 14/19] panvk: enable VK_EXT_shader_object on Valhall (PAN_ARCH
+Subject: [PATCH 12/18] panvk: enable VK_EXT_shader_object on Valhall (PAN_ARCH
  >= 9)
 
 ---

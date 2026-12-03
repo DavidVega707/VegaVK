@@ -1,7 +1,7 @@
-From 38e3b03323f2e6bd9d9b8bdc7762e1a413964de9 Mon Sep 17 00:00:00 2001
-From: DavidVega707 <71233090+DavidVega707@users.noreply.github.com>
+From 48dca7ff30cc27f6ab218f76aad69537d554266b Mon Sep 17 00:00:00 2001
+From: dcortez <davidvega7u7>
 Date: Sun, 29 Nov 2026 15:59:18 -0600
-Subject: [PATCH 06/19] Revert 64 KiB utrace heap on kbase (fixes 4096 CBs
+Subject: [PATCH 03/18] Revert 64 KiB utrace heap on kbase (fixes 4096 CBs
  DEVICE_LOST)
 
 ---

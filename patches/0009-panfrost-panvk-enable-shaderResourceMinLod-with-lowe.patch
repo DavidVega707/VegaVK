@@ -1,7 +1,7 @@
-From 52a5ba4b79f5cff40d0340ad8e8b2f1426e5ca51 Mon Sep 17 00:00:00 2001
+From e2d264cee06130f39ea4abae47568fcffd4f3ed2 Mon Sep 17 00:00:00 2001
 From: DavidVega707 <71233090+DavidVega707@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 01:07:01 -0600
-Subject: [PATCH 11/19] panfrost/panvk: enable shaderResourceMinLod with
+Subject: [PATCH 09/18] panfrost/panvk: enable shaderResourceMinLod with
  lower_txd_clamp
 
 ---

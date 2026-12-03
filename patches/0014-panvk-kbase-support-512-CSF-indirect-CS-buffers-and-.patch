@@ -1,7 +1,7 @@
-From 8bac793a83178eabad97ce99d7c02ee85a36a7f8 Mon Sep 17 00:00:00 2001
+From 14df3c573e8f7f9485aa9e789cbb60b6862c76c0 Mon Sep 17 00:00:00 2001
 From: DavidVega707 <71233090+DavidVega707@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 22:38:44 -0600
-Subject: [PATCH 16/19] panvk/kbase: support >512 CSF indirect CS buffers and
+Subject: [PATCH 14/18] panvk/kbase: support >512 CSF indirect CS buffers and
  dynamic submit array
 
 ---

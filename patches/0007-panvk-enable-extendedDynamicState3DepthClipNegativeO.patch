@@ -1,7 +1,7 @@
-From 06ec7575f94d94550df78dcb73dfd34695660e25 Mon Sep 17 00:00:00 2001
+From b7e69d0b8f67297e85f1d652fbf08e0dfba484ff Mon Sep 17 00:00:00 2001
 From: DavidVega707 <71233090+DavidVega707@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 01:07:01 -0600
-Subject: [PATCH 09/19] panvk: enable
+Subject: [PATCH 07/18] panvk: enable
  extendedDynamicState3DepthClipNegativeOneToOne
 
 ---

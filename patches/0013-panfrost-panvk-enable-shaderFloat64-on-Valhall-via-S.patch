@@ -1,7 +1,7 @@
-From 865ebe68c4dad61e64db7df24732a480fd0fc86c Mon Sep 17 00:00:00 2001
+From abee12be764666fdedba6091b20ee7a64d60f4b4 Mon Sep 17 00:00:00 2001
 From: DavidVega707 <71233090+DavidVega707@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 01:48:13 -0600
-Subject: [PATCH 15/19] panfrost/panvk: enable shaderFloat64 on Valhall via
+Subject: [PATCH 13/18] panfrost/panvk: enable shaderFloat64 on Valhall via
  SPIR-V softfp64 library
 
 ---

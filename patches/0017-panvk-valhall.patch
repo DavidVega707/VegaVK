@@ -1,7 +1,7 @@
 From b240dcedb7cf99d062a01336926d05a22764c0a6 Mon Sep 17 00:00:00 2001
 From: dcortez <davidvega7u7@local>
 Date: Tue, 1 Dec 2026 22:03:56 -0600
-Subject: [PATCH] panvk/valhall:
+Subject: [PATCH 17/18] panvk/valhall:
 
 ---
  src/panfrost/compiler/bifrost/bi_ra.c         |  8 +-
