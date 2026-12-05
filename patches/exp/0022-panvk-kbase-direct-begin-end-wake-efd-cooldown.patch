@@ -1,0 +1,250 @@
+From e90d271fe3817081b3cc2907a06fb9700c3de644 Mon Sep 17 00:00:00 2001
+From: DavidVega707 <davidvega707@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 20:37:44 -0600
+Subject: [PATCH] panvk/kbase:
+
+---
+ src/panfrost/lib/kmod/kbase_kmod.c | 96 +++++++++++++++++++++++++-----
+ 1 file changed, 81 insertions(+), 15 deletions(-)
+
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+index 4409e02..7d04db9 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -29,6 +29,7 @@
+ #include <string.h>
+ #include <assert.h>
+ #include <poll.h>
++#include <sys/eventfd.h>
+ #include <sys/ioctl.h>
+ #include <sys/mman.h>
+ #include <sys/stat.h>
+@@ -1295,7 +1296,10 @@ struct kbase_csf_dev;
+ static struct kbase_csf_dev *ks_group_csf_ref_locked(const void *group);
+ static void kbase_csf_dev_unref(struct kbase_csf_dev *c);
+ static void kbase_csf_pump(struct kbase_csf_dev *c, bool dbg);
++static void kbase_csf_drain_wake(struct kbase_csf_dev *c);
++static void kbase_csf_direct_begin(struct kbase_csf_dev *c);
+ static void kbase_csf_direct_wait(struct kbase_csf_dev *c, uint64_t timeout_ns);
++static void kbase_csf_direct_end(struct kbase_csf_dev *c);
+ 
+ bool
+ pan_kmod_kbase_sync_csf_wait_seq(const uint32_t *handles, unsigned count, const void *group,
+@@ -1380,14 +1384,18 @@ ks_wait_locked(uint32_t *handles, unsigned n, int64_t timeout_nsec, unsigned fla
+    bool did_zero_pump = false;
+    bool did_ppoll_stall = false;
+    unsigned prev_done = 0;
++   struct kbase_csf_dev *held_dev = NULL;
++   int ret = 0;
+ 
+    for (;;) {
+       unsigned done = 0, first = UINT32_MAX;
+       bool external = false;
+       for (unsigned i = 0; i < n; i++) {
+          struct ks_obj *o = ks_get(handles[i]);
+-         if (!o)
+-            return -EINVAL;
++         if (!o) {
++            ret = -EINVAL;
++            goto out;
++         }
+          if (o->state == KS_SUBMITTED && o->external) {
+             struct pollfd pfd = {.fd = o->fd, .events = POLLIN};
+             if (o->fd < 0 || poll(&pfd, 1, 0) > 0)
+@@ -1403,7 +1411,8 @@ ks_wait_locked(uint32_t *handles, unsigned n, int64_t timeout_nsec, unsigned fla
+       if (all ? done == n : done > 0) {
+          if (first_signaled)
+             *first_signaled = first == UINT32_MAX ? 0 : first;
+-         return 0;
++         ret = 0;
++         goto out;
+       }
+       if (done > prev_done) {
+          prev_done = done;
+@@ -1428,7 +1437,8 @@ ks_wait_locked(uint32_t *handles, unsigned n, int64_t timeout_nsec, unsigned fla
+                continue;
+             }
+          }
+-         return -ETIME;
++         ret = -ETIME;
++         goto out;
+       }
+ 
+       if (!available && !did_ppoll_stall) {
+@@ -1442,7 +1452,7 @@ ks_wait_locked(uint32_t *handles, unsigned n, int64_t timeout_nsec, unsigned fla
+                continue;
+             if (!o->external) {
+                if (o->csf_group && !internal_csf_dev)
+-                  internal_csf_dev = ks_group_csf_ref_locked(o->csf_group);
++                  internal_csf_dev = held_dev ? held_dev : ks_group_csf_ref_locked(o->csf_group);
+                continue;
+             }
+             if (o->fd >= 0 && nfds < ARRAY_SIZE(poll_fds)) {
+@@ -1482,23 +1492,27 @@ ks_wait_locked(uint32_t *handles, unsigned n, int64_t timeout_nsec, unsigned fla
+          for (unsigned k = 0; k < nfds; k++)
+             close(poll_fds[k]);
+          if (internal_csf_dev) {
++            if (!held_dev) {
++               held_dev = internal_csf_dev;
++               kbase_csf_direct_begin(held_dev);
++            }
+             if (!did_zero_pump) {
+                did_zero_pump = true;
+                pthread_mutex_unlock(&ks_lock);
+-               kbase_csf_pump(internal_csf_dev, false);
+-               kbase_csf_dev_unref(internal_csf_dev);
++               kbase_csf_pump(held_dev, false);
+                pthread_mutex_lock(&ks_lock);
+                continue;
+             }
+-            /* Wait directly on kbase_fd in the calling thread to avoid background thread wakeup hop. */
++            /* Wait directly on {kbase_fd, wake_efd} while keeping direct_waiters held across
++             * intermediate notifications so kbase_csf_thread never wakes mid-wait. */
++            kbase_csf_drain_wake(held_dev);
+             const uint64_t rem =
+                timeout_nsec == INT64_MAX ? 2000000ull
+                                          : MIN2(2000000ull, (uint64_t)timeout_nsec > now
+                                                                ? (uint64_t)timeout_nsec - now
+                                                                : 0ull);
+             pthread_mutex_unlock(&ks_lock);
+-            kbase_csf_direct_wait(internal_csf_dev, rem);
+-            kbase_csf_dev_unref(internal_csf_dev);
++            kbase_csf_direct_wait(held_dev, rem);
+             pthread_mutex_lock(&ks_lock);
+             continue;
+          }
+@@ -1518,6 +1532,11 @@ ks_wait_locked(uint32_t *handles, unsigned n, int64_t timeout_nsec, unsigned fla
+          pthread_cond_timedwait(&ks_cond, &ks_lock, &ts);
+       }
+    }
++
++out:
++   if (held_dev)
++      kbase_csf_direct_end(held_dev);
++   return ret;
+ }
+ 
+ static int
+@@ -2525,8 +2544,10 @@ struct kbase_csf_dev {
+    struct list_head groups;
+    pthread_t thread;
+    int fd;
++   int wake_efd;
+    int refs;
+    unsigned direct_waiters;
++   bool direct_cooldown;
+    bool thread_started, stop, dead;
+    /* The KCPU queue the submission fences come from (pan_kmod_kbase_csf_fence_fd). */
+    bool kcpu_created;
+@@ -2645,6 +2666,7 @@ kbase_csf_dev_init(struct kbase_kmod_dev *kdev)
+    if (!c)
+       return false;
+    c->fd = kdev->base.fd;
++   c->wake_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    c->refs = 1;
+    pthread_mutex_init(&c->lock, NULL);
+    pthread_mutex_init(&c->pump_lock, NULL);
+@@ -2673,6 +2695,8 @@ static void
+ kbase_csf_dev_unref(struct kbase_csf_dev *c)
+ {
+    if (p_atomic_dec_zero(&c->refs)) {
++      if (c->wake_efd >= 0)
++         close(c->wake_efd);
+       pthread_cond_destroy(&c->cond);
+       pthread_mutex_destroy(&c->pump_lock);
+       pthread_mutex_destroy(&c->lock);
+@@ -2690,6 +2714,7 @@ kbase_csf_dev_finish(struct kbase_kmod_dev *kdev)
+    pthread_mutex_lock(&c->lock);
+    c->stop = true;
+    const bool started = c->thread_started;
++   pthread_cond_broadcast(&c->cond);
+    pthread_mutex_unlock(&c->lock);
+    if (started)
+       pthread_join(c->thread, NULL);
+@@ -2814,6 +2839,10 @@ kbase_csf_pump(struct kbase_csf_dev *c, bool dbg)
+          fin[i].done(fin[i].data, fin_ok[i]);
+    }
+    if (n) {
++      if (c->wake_efd >= 0) {
++         const uint64_t one = 1;
++         UNUSED ssize_t wr = write(c->wake_efd, &one, sizeof(one));
++      }
+       pthread_mutex_lock(&c->lock);
+       for (unsigned i = 0; i < n; i++)
+          fin_group[i]->done_seq = MAX2(fin_group[i]->done_seq, fin[i].seq);
+@@ -2824,23 +2853,47 @@ kbase_csf_pump(struct kbase_csf_dev *c, bool dbg)
+ }
+ 
+ static void
+-kbase_csf_direct_wait(struct kbase_csf_dev *c, uint64_t timeout_ns)
++kbase_csf_drain_wake(struct kbase_csf_dev *c)
+ {
+-   struct timespec ts = {.tv_sec = timeout_ns / 1000000000ull,
+-                         .tv_nsec = timeout_ns % 1000000000ull};
+-   struct pollfd pfd = {.fd = c->fd, .events = POLLIN};
++   if (c->wake_efd < 0)
++      return;
++   uint64_t v;
++   while (read(c->wake_efd, &v, sizeof(v)) > 0)
++      ;
++}
+ 
++static void
++kbase_csf_direct_begin(struct kbase_csf_dev *c)
++{
+    pthread_mutex_lock(&c->lock);
+    c->direct_waiters++;
++   c->direct_cooldown = true;
+    pthread_mutex_unlock(&c->lock);
++}
+ 
+-   ppoll(&pfd, 1, &ts, NULL);
++static void
++kbase_csf_direct_wait(struct kbase_csf_dev *c, uint64_t timeout_ns)
++{
++   struct timespec ts = {.tv_sec = timeout_ns / 1000000000ull,
++                         .tv_nsec = timeout_ns % 1000000000ull};
++   struct pollfd pfds[2] = {
++      {.fd = c->fd, .events = POLLIN},
++      {.fd = c->wake_efd, .events = POLLIN},
++   };
++   const nfds_t nfds = c->wake_efd >= 0 ? 2 : 1;
++
++   ppoll(pfds, nfds, &ts, NULL);
+    kbase_csf_pump(c, false);
++}
+ 
++static void
++kbase_csf_direct_end(struct kbase_csf_dev *c)
++{
+    pthread_mutex_lock(&c->lock);
+    if (--c->direct_waiters == 0)
+       pthread_cond_broadcast(&c->cond);
+    pthread_mutex_unlock(&c->lock);
++   kbase_csf_dev_unref(c);
+ }
+ 
+ static void *
+@@ -2856,6 +2909,19 @@ kbase_csf_thread(void *arg)
+       pthread_mutex_lock(&c->lock);
+       while (c->direct_waiters > 0 && !c->stop)
+          pthread_cond_wait(&c->cond, &c->lock);
++      if (c->direct_cooldown && !c->stop) {
++         c->direct_cooldown = false;
++         struct timespec ts;
++         clock_gettime(CLOCK_MONOTONIC, &ts);
++         ts.tv_nsec += 2000000ll;
++         if (ts.tv_nsec >= 1000000000ll) {
++            ts.tv_sec++;
++            ts.tv_nsec -= 1000000000ll;
++         }
++         pthread_cond_timedwait(&c->cond, &c->lock, &ts);
++         while (c->direct_waiters > 0 && !c->stop)
++            pthread_cond_wait(&c->cond, &c->lock);
++      }
+       bool busy = false;
+       list_for_each_entry(struct pan_kmod_kbase_csf_group, g, &c->groups, link)
+          busy |= g->nr_subs != 0;
+-- 
+2.55.0
+

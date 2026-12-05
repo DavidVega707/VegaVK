@@ -1,0 +1,170 @@
+From 5e3ccd9bac943b3fd29cbe461952c4dda3aca298 Mon Sep 17 00:00:00 2001
+From: DavidVega707 <davidvega707@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 19:46:15 -0600
+Subject: [PATCH] panvk/kbase:
+
+---
+ src/panfrost/lib/kmod/kbase_kmod.c | 95 ++++++++++++++++++++----------
+ 1 file changed, 64 insertions(+), 31 deletions(-)
+
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+index 7d27e93..4409e02 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -1295,6 +1295,7 @@ struct kbase_csf_dev;
+ static struct kbase_csf_dev *ks_group_csf_ref_locked(const void *group);
+ static void kbase_csf_dev_unref(struct kbase_csf_dev *c);
+ static void kbase_csf_pump(struct kbase_csf_dev *c, bool dbg);
++static void kbase_csf_direct_wait(struct kbase_csf_dev *c, uint64_t timeout_ns);
+ 
+ bool
+ pan_kmod_kbase_sync_csf_wait_seq(const uint32_t *handles, unsigned count, const void *group,
+@@ -1489,7 +1490,17 @@ ks_wait_locked(uint32_t *handles, unsigned n, int64_t timeout_nsec, unsigned fla
+                pthread_mutex_lock(&ks_lock);
+                continue;
+             }
++            /* Wait directly on kbase_fd in the calling thread to avoid background thread wakeup hop. */
++            const uint64_t rem =
++               timeout_nsec == INT64_MAX ? 2000000ull
++                                         : MIN2(2000000ull, (uint64_t)timeout_nsec > now
++                                                               ? (uint64_t)timeout_nsec - now
++                                                               : 0ull);
++            pthread_mutex_unlock(&ks_lock);
++            kbase_csf_direct_wait(internal_csf_dev, rem);
+             kbase_csf_dev_unref(internal_csf_dev);
++            pthread_mutex_lock(&ks_lock);
++            continue;
+          }
+       }
+       did_ppoll_stall = false;
+@@ -2513,7 +2524,9 @@ struct kbase_csf_dev {
+    pthread_cond_t cond;
+    struct list_head groups;
+    pthread_t thread;
++   int fd;
+    int refs;
++   unsigned direct_waiters;
+    bool thread_started, stop, dead;
+    /* The KCPU queue the submission fences come from (pan_kmod_kbase_csf_fence_fd). */
+    bool kcpu_created;
+@@ -2631,6 +2644,7 @@ kbase_csf_dev_init(struct kbase_kmod_dev *kdev)
+    struct kbase_csf_dev *c = calloc(1, sizeof(*c));
+    if (!c)
+       return false;
++   c->fd = kdev->base.fd;
+    c->refs = 1;
+    pthread_mutex_init(&c->lock, NULL);
+    pthread_mutex_init(&c->pump_lock, NULL);
+@@ -2741,6 +2755,33 @@ static void
+ kbase_csf_pump(struct kbase_csf_dev *c, bool dbg)
+ {
+    pthread_mutex_lock(&c->pump_lock);
++   struct pollfd pfd = {.fd = c->fd, .events = POLLIN};
++   if (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) {
++      uint8_t notes[KBASE_CSF_NOTIFICATION_SIZE * 8];
++      const ssize_t got = read(c->fd, notes, sizeof(notes));
++      for (ssize_t o = 0; o + KBASE_CSF_NOTIFICATION_SIZE <= got;
++           o += KBASE_CSF_NOTIFICATION_SIZE) {
++         if (notes[o] != KBASE_CSF_NOTIFICATION_GPU_QUEUE_GROUP_ERROR)
++            continue;
++         static const char *const kinds[] = {"group fault", "queue fault",
++                                             "progress timeout", "tiler heap out of memory"};
++         const uint8_t handle = notes[o + 8], kind = notes[o + 16];
++         uint64_t sideband;
++         uint32_t status;
++         memcpy(&sideband, &notes[o + 24], sizeof(sideband));
++         memcpy(&status, &notes[o + 32], sizeof(status));
++         mesa_loge("kbase: queue group %u: %s (type %u), status 0x%08x (exception 0x%02x), "
++                   "sideband 0x%016" PRIx64 ", queue %u",
++                   handle, kind < ARRAY_SIZE(kinds) ? kinds[kind] : "unknown", kind, status,
++                   status & 0xff, sideband, kind == 1 ? notes[o + 36] : 0);
++         pthread_mutex_lock(&c->lock);
++         list_for_each_entry(struct pan_kmod_kbase_csf_group, g, &c->groups, link) {
++            if (g->handle == handle)
++               g->faulted = true;
++         }
++         pthread_mutex_unlock(&c->lock);
++      }
++   }
+    /* Collected under the lock, run outside it; done_seq moves only after the callbacks, so
+     * a wait (and a group destroy) returns once the signals are in. */
+    struct kbase_csf_sub fin[64];
+@@ -2782,6 +2823,26 @@ kbase_csf_pump(struct kbase_csf_dev *c, bool dbg)
+    pthread_mutex_unlock(&c->pump_lock);
+ }
+ 
++static void
++kbase_csf_direct_wait(struct kbase_csf_dev *c, uint64_t timeout_ns)
++{
++   struct timespec ts = {.tv_sec = timeout_ns / 1000000000ull,
++                         .tv_nsec = timeout_ns % 1000000000ull};
++   struct pollfd pfd = {.fd = c->fd, .events = POLLIN};
++
++   pthread_mutex_lock(&c->lock);
++   c->direct_waiters++;
++   pthread_mutex_unlock(&c->lock);
++
++   ppoll(&pfd, 1, &ts, NULL);
++   kbase_csf_pump(c, false);
++
++   pthread_mutex_lock(&c->lock);
++   if (--c->direct_waiters == 0)
++      pthread_cond_broadcast(&c->cond);
++   pthread_mutex_unlock(&c->lock);
++}
++
+ static void *
+ kbase_csf_thread(void *arg)
+ {
+@@ -2793,6 +2854,8 @@ kbase_csf_thread(void *arg)
+ 
+    for (;;) {
+       pthread_mutex_lock(&c->lock);
++      while (c->direct_waiters > 0 && !c->stop)
++         pthread_cond_wait(&c->cond, &c->lock);
+       bool busy = false;
+       list_for_each_entry(struct pan_kmod_kbase_csf_group, g, &c->groups, link)
+          busy |= g->nr_subs != 0;
+@@ -2801,38 +2864,8 @@ kbase_csf_thread(void *arg)
+       if (stop)
+          break;
+ 
+-      /* The event is a wakeup, not the completion record: the seqnos are. A short timeout
+-       * covers an update whose event was consumed before its submission was recorded. */
+       struct pollfd pfd = {.fd = kdev->base.fd, .events = POLLIN};
+-      if (poll(&pfd, 1, busy ? 1 : 50) > 0 && (pfd.revents & POLLIN)) {
+-         uint8_t notes[KBASE_CSF_NOTIFICATION_SIZE * 8];
+-         const ssize_t got = read(kdev->base.fd, notes, sizeof(notes));
+-         for (ssize_t o = 0; o + KBASE_CSF_NOTIFICATION_SIZE <= got;
+-              o += KBASE_CSF_NOTIFICATION_SIZE) {
+-            if (notes[o] != KBASE_CSF_NOTIFICATION_GPU_QUEUE_GROUP_ERROR)
+-               continue;
+-            /* struct base_csf_notification: the group handle at 8, then a
+-             * base_gpu_queue_group_error: error_type at 16, sideband at 24, status at 32 (the
+-             * exception type in its low byte), and for a queue error the CS index at 36. */
+-            static const char *const kinds[] = {"group fault", "queue fault",
+-                                                "progress timeout", "tiler heap out of memory"};
+-            const uint8_t handle = notes[o + 8], kind = notes[o + 16];
+-            uint64_t sideband;
+-            uint32_t status;
+-            memcpy(&sideband, &notes[o + 24], sizeof(sideband));
+-            memcpy(&status, &notes[o + 32], sizeof(status));
+-            mesa_loge("kbase: queue group %u: %s (type %u), status 0x%08x (exception 0x%02x), "
+-                      "sideband 0x%016" PRIx64 ", queue %u",
+-                      handle, kind < ARRAY_SIZE(kinds) ? kinds[kind] : "unknown", kind, status,
+-                      status & 0xff, sideband, kind == 1 ? notes[o + 36] : 0);
+-            pthread_mutex_lock(&c->lock);
+-            list_for_each_entry(struct pan_kmod_kbase_csf_group, g, &c->groups, link) {
+-               if (g->handle == handle)
+-                  g->faulted = true;
+-            }
+-            pthread_mutex_unlock(&c->lock);
+-         }
+-      }
++      poll(&pfd, 1, busy ? 1 : 50);
+ 
+       if (dbg && busy && ++polls % 500 == 0) {
+          pthread_mutex_lock(&c->lock);
+-- 
+2.55.0
+

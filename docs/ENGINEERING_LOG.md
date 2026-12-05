@@ -61,6 +61,18 @@ This document records the real hardware/kernel issues encountered while building
   - `ab_probe` (3 interleaved rounds): `hdr_2160p_basic black_cells=0/144`, `bench_barriers=1.94/2.88/3.27 ms`, `bench_compute=4.42/4.37/4.88 ms`, `bench_tess_vb=10.19/10.34/9.42 ms`
   - `logcat -s MESA:E panvk:E`: 0 errors.
 
+### 1.9 `v1.2.2-stable` & `v1.2.3-exp`: Doorbell Fast-Path, Zero-Alloc Submit, MT6899 C-States & `-O3`
+- **`v1.2.2-stable` (`0019`, `6659751`):**
+  - Disabled `VK_EXT_map_memory_placed` (`memoryMapPlaced` / `memoryUnmapReserve`) on `kbase` (`!pan_kmod_dev_is_kbase`).
+  - Added `stack_calls[64]` in `panvk_queue_submit_kbase` to avoid heap allocation on typical submits (`<= 20` command buffers).
+  - Expanded `~fpow` → `fmul` algebraic chains (`3.0, 4.0, 7.0, 9.0, 10.0, 12.0`) while keeping `max_unroll_iterations = 32`.
+  - Added multi-user Android shader cache fallback via `/proc/self/cmdline` (`/data/user/<uid>/<pkg>/cache` → `/data/data/<pkg>/cache` → `/data/local/tmp`).
+  - Enabled `VK_EXT_primitives_generated_query` (`PAN_ARCH >= 10`) and raised Valhall Tess/GS limits (`128/128/4096/128/128/64`).
+- **`v1.2.3-exp` (`0020`–`0024`, `18773b9`, `-O3` release build):**
+  - **Direct wait & `wake_efd` (`0020`–`0023`):** `kbase_csf_direct_begin/wait/end` with `held_dev`, `eventfd` `wake_efd`, `2 ms` `direct_cooldown`, and `c->thread_started = false` before `pthread_join`.
+  - **HW doorbell fast-path & zero-alloc submit (`0024`):** Touches `r->io` doorbell directly when `CS_ACTIVE` (skipping `KBASE_IOCTL_CS_QUEUE_KICK`), drops duplicate ring-end `FLUSH_CACHE2`, uses `inline_signals[4]` / stack `signals[8]`, requests high CSF priority (`0` with fallback to `MEDIUM`), and caps `kbase_csf_direct_wait` slices at `1.5 ms` for the first `32 ms` to prevent MT6899 deep C-states (`cpuoff-b`/`clusteroff-b`/`mcusysoff-b`).
+  - **Verified vs `faux_rc8` on POCO X7 Pro:** `wls_breakdown` `tot=12.47 ms` (vs `12.53/12.86 ms`), `sub=0.02–0.03 ms` (vs `0.04 ms`), `gpu=12.00 ms` (vs `12.07–12.11 ms`), `bench_barriers=1.58 ms` (1.75x faster), `bench_tess_vb=7.58 ms` (1.39x faster); `vk_probe_g720` `25/25 PASS`, `vk_probe_g720_v2` `12/12 PASS (fails=0)`, `logcat` 0 errors.
+
 ---
 
 ## 2. Full Disaster Recovery (Rebuild Everything From Zero)
@@ -72,11 +84,13 @@ If you ever lose your local environment, you can rebuild the exact driver binari
    git clone https://github.com/JimVulkan/mali-panvk.git
    cd mali-panvk
    ```
-2. **Apply all 18 VegaVK patches in order (`v1.2.1-stable`):**
+2. **Apply all 19 VegaVK stable patches in order (`v1.2.2-stable`), plus `patches/exp/*.patch` for `v1.2.3-exp`:**
    ```bash
    git am /path/to/VegaVK/patches/*.patch
+   # Optional for v1.2.3-exp:
+   git am /path/to/VegaVK/patches/exp/*.patch
    ```
-3. **Configure & build with Android NDK (r27c, API 31) and Meson/Ninja:**
+3. **Configure & build with Android NDK (r27c, API 31) and Meson/Ninja (`-Dbuildtype=release` for `-O3`):**
    See [`PLAN_COMPILACION_PANVK_G720_LINUX.md`](PLAN_COMPILACION_PANVK_G720_LINUX.md) for the exact Meson cross-file and flags, then run:
    ```bash
    ninja -C build-android -j4 src/panfrost/vulkan/libvulkan_panfrost.so

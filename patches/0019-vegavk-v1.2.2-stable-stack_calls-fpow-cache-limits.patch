@@ -1,0 +1,182 @@
+From 66597517a511313b4c6ebec375e06c7e0fc1965f Mon Sep 17 00:00:00 2001
+From: dcortez <davidvega7u7@local>
+Date: Sat, 5 Dec 2026 08:13:08 -0600
+Subject: [PATCH] vegavk: v1.2.2 stack_calls, fpow chains, honest placed map,
+ Android cache fallback, primitives_generated_query & tess/GS limits
+
+---
+ .../compiler/bifrost/bifrost_nir_algebraic.py |  6 ++++
+ src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c  | 12 ++++++--
+ src/panfrost/vulkan/panvk_physical_device.c   | 28 +++++++++++++++++++
+ .../vulkan/panvk_vX_physical_device.c         | 24 ++++++++++------
+ 4 files changed, 58 insertions(+), 12 deletions(-)
+
+diff --git a/src/panfrost/compiler/bifrost/bifrost_nir_algebraic.py b/src/panfrost/compiler/bifrost/bifrost_nir_algebraic.py
+index 6d2e4e5..6595f28 100644
+--- a/src/panfrost/compiler/bifrost/bifrost_nir_algebraic.py
++++ b/src/panfrost/compiler/bifrost/bifrost_nir_algebraic.py
+@@ -210,8 +210,14 @@ algebraic_late += [
+ # nir_opt_algebraic, but since Panfrost is using lower_fpow we are
+ # enforcing them here.
+ algebraic_late += [
++    (('~fpow', a, 3.0), ('fmul', ('fmul', a, a), a)),
++    (('~fpow', a, 4.0), ('fmul', ('fmul', a, a), ('fmul', a, a))),
+     (('~fpow', a, 5.0), ('fmul', ('fmul', ('fmul', a, a), ('fmul', a, a)), a)),
+     (('~fpow', a, 6.0), ('fmul', ('fmul', ('fmul', a, a), ('fmul', a, a)), ('fmul', a, a))),
++    (('~fpow', a, 7.0), ('fmul', ('fmul', ('fmul', a, a), ('fmul', a, a)), ('fmul', ('fmul', a, a), a))),
++    (('~fpow', a, 9.0), ('fmul', ('fmul', ('fmul', ('fmul', a, a), ('fmul', a, a)), ('fmul', ('fmul', a, a), ('fmul', a, a))), a)),
++    (('~fpow', a, 10.0), ('fmul', ('fmul', ('fmul', ('fmul', a, a), ('fmul', a, a)), ('fmul', ('fmul', a, a), ('fmul', a, a))), ('fmul', a, a))),
++    (('~fpow', a, 12.0), ('fmul', ('fmul', ('fmul', a, a), ('fmul', a, a)), ('fmul', ('fmul', ('fmul', a, a), ('fmul', a, a)), ('fmul', ('fmul', a, a), ('fmul', a, a))))),
+ ]
+ 
+ # Returns fmul chain tuple for k-th power of 2.
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+index e77f3f9..3a279f0 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+@@ -1634,11 +1634,16 @@ panvk_queue_submit_kbase(struct panvk_gpu_queue *queue, struct vk_queue_submit *
+          container_of(vk_submit->command_buffers[i], struct panvk_cmd_buffer, vk);
+ 
+    const unsigned max_calls = PANVK_SUBQUEUE_COUNT * (1 + nr_cmdbufs);
+-   struct pan_kmod_kbase_cs_call *calls = malloc(max_calls * sizeof(*calls));
++   struct pan_kmod_kbase_cs_call stack_calls[64];
++   struct pan_kmod_kbase_cs_call *calls =
++      max_calls <= ARRAY_SIZE(stack_calls)
++         ? stack_calls
++         : malloc(max_calls * sizeof(*calls));
+    struct panvk_kbase_csf_done *d =
+       malloc(sizeof(*d) + vk_submit->signal_count * sizeof(uint32_t));
+    if (!calls || !d) {
+-      free(calls);
++      if (calls != stack_calls)
++         free(calls);
+       free(d);
+       if (cmdbufs != stack_cmdbufs)
+          free(cmdbufs);
+@@ -1702,7 +1707,8 @@ panvk_queue_submit_kbase(struct panvk_gpu_queue *queue, struct vk_queue_submit *
+       pan_kmod_kbase_csf_submit(queue->kbase_group, calls, nr_calls,
+                                 submit_mask, wait_seq, prior_waits,
+                                 panvk_kbase_csf_done, d);
+-   free(calls);
++   if (calls != stack_calls)
++      free(calls);
+    if (cmdbufs != stack_cmdbufs)
+       free(cmdbufs);
+    if (refresh)
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index e73a493..aca4167 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -17,6 +17,7 @@
+ 
+ #if DETECT_OS_ANDROID
+ #include <dlfcn.h>
++#include <fcntl.h>
+ #include <unistd.h>
+ #endif
+ 
+@@ -179,6 +180,33 @@ panvk_android_disk_cache_dir(void)
+       }
+    }
+ 
++   if (!dir[0]) {
++      int fd = open("/proc/self/cmdline", O_RDONLY);
++      if (fd >= 0) {
++         char pkg[256] = {0};
++         ssize_t n = read(fd, pkg, sizeof(pkg) - 1);
++         close(fd);
++         if (n > 0) {
++            pkg[n] = '\0';
++            char *colon = strchr(pkg, ':');
++            if (colon)
++               *colon = '\0';
++            if (pkg[0] && !strchr(pkg, '/')) {
++               unsigned long user_id = (unsigned long)(getuid() / 100000);
++               snprintf(dir, sizeof(dir), "/data/user/%lu/%s/cache", user_id, pkg);
++               if (access(dir, W_OK) != 0) {
++                  snprintf(dir, sizeof(dir), "/data/data/%s/cache", pkg);
++                  if (access(dir, W_OK) != 0)
++                     dir[0] = '\0';
++               }
++            }
++         }
++      }
++   }
++
++   if (!dir[0] && access("/data/local/tmp", W_OK) == 0)
++      snprintf(dir, sizeof(dir), "/data/local/tmp");
++
+    disk_cache_set_default_dir(dir[0] ? dir : NULL);
+ }
+ #endif
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index 3a03eef..01a1d1c 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -195,7 +195,7 @@ panvk_per_arch(get_physical_device_extensions)(
+       .EXT_legacy_dithering = true,
+       .EXT_line_rasterization = true,
+       .EXT_load_store_op_none = true,
+-      .EXT_map_memory_placed = true,
++      .EXT_map_memory_placed = !pan_kmod_dev_is_kbase(device->kmod.dev),
+       .EXT_nested_command_buffer = PAN_ARCH >= 10,
+       .EXT_memory_budget = true,
+       .EXT_memory_priority = PAN_ARCH >= 10,
+@@ -213,6 +213,7 @@ panvk_per_arch(get_physical_device_extensions)(
+ 	  .EXT_present_timing =
+          device->kmod.dev->props.gpu_can_query_timestamp,
+ #endif
++      .EXT_primitives_generated_query = PAN_ARCH >= 10,
+       .EXT_private_data = true,
+       .EXT_primitive_topology_list_restart = true,
+       .EXT_provoking_vertex = true,
+@@ -781,9 +782,9 @@ panvk_per_arch(get_physical_device_features)(
+       .nestedCommandBufferSimultaneousUse = PAN_ARCH >= 10,
+ 
+       /* VK_EXT_map_memory_placed */
+-      .memoryMapPlaced = true,
++      .memoryMapPlaced = !pan_kmod_dev_is_kbase(device->kmod.dev),
+       .memoryMapRangePlaced = false,
+-      .memoryUnmapReserve = true,
++      .memoryUnmapReserve = !pan_kmod_dev_is_kbase(device->kmod.dev),
+       .memoryPriority = PAN_ARCH >= 10,
+       .pageableDeviceLocalMemory = PAN_ARCH >= 10,
+ 
+@@ -811,6 +812,11 @@ panvk_per_arch(get_physical_device_features)(
+       /* Video is not currently supported, so set to false */
+       .unifiedImageLayoutsVideo = false,
+ 
++      /* VK_EXT_primitives_generated_query */
++      .primitivesGeneratedQuery = PAN_ARCH >= 10,
++      .primitivesGeneratedQueryWithRasterizerDiscard = false,
++      .primitivesGeneratedQueryWithNonZeroStreams = false,
++
+       /* VK_EXT_zero_initialize_device_memory */
+       .zeroInitializeDeviceMemory = true,
+ 
+@@ -1019,16 +1025,16 @@ panvk_per_arch(get_physical_device_properties)(
+       /* Tessellation is emulated (panvk_nir_lower_gs.c); these are the spec minimums. */
+       .maxTessellationGenerationLevel = 64,
+       .maxTessellationPatchSize = 32,
+-      .maxTessellationControlPerVertexInputComponents = 64,
+-      .maxTessellationControlPerVertexOutputComponents = 64,
++      .maxTessellationControlPerVertexInputComponents = PAN_ARCH >= 10 ? 128 : 64,
++      .maxTessellationControlPerVertexOutputComponents = PAN_ARCH >= 10 ? 128 : 64,
+       .maxTessellationControlPerPatchOutputComponents = 120,
+-      .maxTessellationControlTotalOutputComponents = 2048,
+-      .maxTessellationEvaluationInputComponents = 64,
+-      .maxTessellationEvaluationOutputComponents = 64,
++      .maxTessellationControlTotalOutputComponents = PAN_ARCH >= 10 ? 4096 : 2048,
++      .maxTessellationEvaluationInputComponents = PAN_ARCH >= 10 ? 128 : 64,
++      .maxTessellationEvaluationOutputComponents = PAN_ARCH >= 10 ? 128 : 64,
+       /* Matching what the vendor driver reports on the same chip, except invocations: the
+        * emulation runs a geometry shader once per input primitive, not N times. */
+       /* One emulation invocation per (primitive, gl_InvocationID); 32 is the spec minimum. */
+-      .maxGeometryShaderInvocations = 32,
++      .maxGeometryShaderInvocations = PAN_ARCH >= 10 ? 64 : 32,
+       .maxGeometryInputComponents = 64,
+       .maxGeometryOutputComponents = 128,
+       .maxGeometryOutputVertices = 256,
+-- 
+2.55.0
+

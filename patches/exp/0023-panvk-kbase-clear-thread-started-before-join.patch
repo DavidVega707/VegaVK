@@ -1,0 +1,25 @@
+From ca779265637151d7a000b460df6b4ef934990098 Mon Sep 17 00:00:00 2001
+From: dcortez <davidvega7u7@local>
+Date: Sat, 5 Dec 2026 08:32:03 -0600
+Subject: [PATCH] panvk/kbase: clear thread_started before pthread_join in
+ kbase_csf_dev_finish
+
+---
+ src/panfrost/lib/kmod/kbase_kmod.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+index 7d04db9..39eb073 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -2714,6 +2714,7 @@ kbase_csf_dev_finish(struct kbase_kmod_dev *kdev)
+    pthread_mutex_lock(&c->lock);
+    c->stop = true;
+    const bool started = c->thread_started;
++   c->thread_started = false;
+    pthread_cond_broadcast(&c->cond);
+    pthread_mutex_unlock(&c->lock);
+    if (started)
+-- 
+2.55.0
+
