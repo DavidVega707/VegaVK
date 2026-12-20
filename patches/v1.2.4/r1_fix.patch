@@ -1,0 +1,68 @@
+From 4596545c473e1075e3af37db20ef87dc872a4071 Mon Sep 17 00:00:00 2001
+From: dcortez <davidvega7u7@local>
+Date: Sat, 19 Dec 2026 17:51:14 -0600
+Subject: [PATCH] panfrost/bi: guard bi_add_branch_compare_values and dest
+ tests with bi_is_ssa
+
+bi_add_branch_compare_values() unconditionally passed I->src[0].value and
+I->src[1].value to BITSET_SET(deps, ...), even when those operands are
+non-SSA values (e.g., BI_INDEX_CONSTANT, BI_INDEX_FAU, or BI_INDEX_REGISTER).
+After deps allocation was tightened to BITSET_WORDS(ctx->ssa_alloc),
+out-of-bounds BITSET_SET calls corrupted adjacent Scudo heap chunks by
+setting bit 0 (|= 1) on live pointers (causing SIGABRT in u_queue.c
+pthread_join and SIGBUS BUS_ADRALN in __cxa_finalize/libui.so).
+
+Guard I->src[0]/I->src[1] with bi_is_ssa() and use bi_foreach_ssa_dest()
+in bi_helper_block_update() and bi_analyze_helper_requirements().
+---
+ .../compiler/bifrost/bi_helper_invocations.c        | 13 ++++++++-----
+ 1 file changed, 8 insertions(+), 5 deletions(-)
+
+diff --git a/src/panfrost/compiler/bifrost/bi_helper_invocations.c b/src/panfrost/compiler/bifrost/bi_helper_invocations.c
+index c908d98..ed0ccd2 100644
+--- a/src/panfrost/compiler/bifrost/bi_helper_invocations.c
++++ b/src/panfrost/compiler/bifrost/bi_helper_invocations.c
+@@ -103,7 +103,8 @@ bi_add_branch_compare_values(const bi_instr *I, BITSET_WORD *deps)
+    case BI_OPCODE_BRANCHZI:
+    case BI_OPCODE_BRANCHC_I16:
+    case BI_OPCODE_BRANCHC_I32:
+-      BITSET_SET(deps, I->src[0].value);
++      if (bi_is_ssa(I->src[0]))
++         BITSET_SET(deps, I->src[0].value);
+       break;
+    case BI_OPCODE_BRANCH_F16:
+    case BI_OPCODE_BRANCH_F32:
+@@ -121,8 +122,10 @@ bi_add_branch_compare_values(const bi_instr *I, BITSET_WORD *deps)
+    case BI_OPCODE_BRANCHZ_S32:
+    case BI_OPCODE_BRANCHZ_U16:
+    case BI_OPCODE_BRANCHZ_U32:
+-      BITSET_SET(deps, I->src[0].value);
+-      BITSET_SET(deps, I->src[1].value);
++      if (bi_is_ssa(I->src[0]))
++         BITSET_SET(deps, I->src[0].value);
++      if (bi_is_ssa(I->src[1]))
++         BITSET_SET(deps, I->src[1].value);
+       break;
+    default:
+       break;
+@@ -220,7 +223,7 @@ bi_helper_block_update(BITSET_WORD *deps, bi_block *block)
+ 
+    bi_foreach_instr_in_block_rev(block, I) {
+       /* If a destination is required by helper invocation... */
+-      bi_foreach_dest(I, d) {
++      bi_foreach_ssa_dest(I, d) {
+          if (!BITSET_TEST(deps, I->dest[d].value))
+             continue;
+ 
+@@ -271,7 +274,7 @@ bi_analyze_helper_requirements(bi_context *ctx)
+ 
+       bool exec = false;
+ 
+-      bi_foreach_dest(I, d)
++      bi_foreach_ssa_dest(I, d)
+          exec |= BITSET_TEST(deps, I->dest[d].value);
+ 
+       I->skip = !exec;
+-- 
+2.55.0
+

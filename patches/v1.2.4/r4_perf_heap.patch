@@ -1,0 +1,587 @@
+From eb0b689a118a06b06a12eba2a242907183c10d9a Mon Sep 17 00:00:00 2001
+From: dcortez <davidvega7u7@local>
+Date: Sat, 19 Dec 2026 18:18:26 -0600
+Subject: [PATCH 3/3] panvk: add R4 RAM-scaled heap, PANVK_LAZY_INVAL, and
+ PANVK_BIND_SKIP
+
+- panvk_physical_device.c: scale kbase device-local heap from total
+  physical RAM via PANVK_KBASE_HEAP_PERCENT (default 100, matching
+  faux_v200's 11312 MiB on 12 GiB hosts when drirc heap_memory_percent
+  is heuristic).
+- csf/panvk_vX_cmd_buffer.c & csf/{cmd_draw,cmd_dispatch,cmd_precomp,
+  cmd_event}: add PANVK_LAZY_INVAL (default 1), deferring un-waited pure
+  non-L2/LSC RO L1 invalidates (others == INVALIDATE) into
+  pending_ro_inval_mask until folded into a subsequent FLUSH_CACHE2 /
+  EndCommandBuffer clean or flushed before subqueue GPU work.
+- panvk_vX_cmd_desc_state.c & panvk_vX_descriptor_set.c &
+  panvk_vX_cmd_draw.c: add PANVK_BIND_SKIP (default 1), tracking
+  per-set mutation generation (set->gen) and dynamic offset/ssbo equality
+  to elide redundant DESC_STATE dirtying, and gating CmdBindVertexBuffers2
+  elision under the same toggle for clean A/B testing.
+- shaderOutputViewportIndex remains disabled pending a non-regressive
+  VS->compute pre-rasterization pass + vp_run_list (Valhall HW has no
+  VARYING_SLOT_VIEWPORT output).
+---
+ src/panfrost/vulkan/csf/panvk_cmd_buffer.h    | 12 +++
+ src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c | 76 +++++++++++++++++--
+ .../vulkan/csf/panvk_vX_cmd_dispatch.c        |  2 +
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c   |  6 ++
+ src/panfrost/vulkan/csf/panvk_vX_cmd_event.c  |  3 +
+ .../vulkan/csf/panvk_vX_cmd_precomp.c         |  1 +
+ src/panfrost/vulkan/panvk_cmd_desc_state.h    |  1 +
+ src/panfrost/vulkan/panvk_cmd_dispatch.h      |  3 +
+ src/panfrost/vulkan/panvk_descriptor_set.h    |  9 +++
+ src/panfrost/vulkan/panvk_physical_device.c   | 34 ++++++++-
+ src/panfrost/vulkan/panvk_physical_device.h   |  3 +
+ src/panfrost/vulkan/panvk_vX_cmd_desc_state.c | 64 +++++++++++-----
+ src/panfrost/vulkan/panvk_vX_cmd_draw.c       |  4 +-
+ src/panfrost/vulkan/panvk_vX_descriptor_set.c |  4 +
+ 14 files changed, 194 insertions(+), 28 deletions(-)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_cmd_buffer.h b/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
+index a3cd423..e022881 100644
+--- a/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
++++ b/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
+@@ -596,6 +596,7 @@ struct panvk_cmd_buffer {
+       bool contains_timestamp_queries;
+       bool uses_poly_heap;
+       bool frag_ro_l1_clean;
++      uint8_t pending_ro_inval_mask;
+ 
+       struct panvk_cond_render_state cond_render;
+    } state;
+@@ -882,6 +883,17 @@ cs_next_iter_sb(struct panvk_cmd_buffer *cmdbuf,
+    }
+ }
+ 
++void panvk_per_arch(flush_pending_ro_inval_slow)(struct panvk_cmd_buffer *cmdbuf,
++                                                 uint32_t subqueue_mask);
++
++static inline void
++panvk_cmd_flush_ro_inval(struct panvk_cmd_buffer *cmdbuf,
++                         uint32_t subqueue_mask)
++{
++   if (unlikely(cmdbuf->state.pending_ro_inval_mask & subqueue_mask))
++      panvk_per_arch(flush_pending_ro_inval_slow)(cmdbuf, subqueue_mask);
++}
++
+ void panvk_per_arch(add_cs_deps)(
+    struct panvk_cmd_buffer *cmdbuf,
+    const VkDependencyInfo *in,
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
+index b223c40..de99392 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
+@@ -171,21 +171,31 @@ finish_cs(struct panvk_cmd_buffer *cmdbuf, uint32_t subqueue, bool idle)
+     * those cache lines might get evicted asynchronously and their content
+     * pushed back to main memory after the CPU has written new stuff there.
+     * An idle subqueue wrote none of that memory (see EndCommandBuffer). */
+-   if (!idle) {
++   const bool flush_pending_ro =
++      (cmdbuf->state.pending_ro_inval_mask & BITFIELD_BIT(subqueue)) != 0;
++   cmdbuf->state.pending_ro_inval_mask &= ~BITFIELD_BIT(subqueue);
++
++   if (!idle || flush_pending_ro) {
+       struct cs_index flush_id = cs_scratch_reg32(b, 0);
++      enum mali_cs_flush_mode l2_mode =
++         !idle ? MALI_CS_FLUSH_MODE_CLEAN : MALI_CS_FLUSH_MODE_NONE;
++      enum mali_cs_flush_mode lsc_mode =
++         !idle ? MALI_CS_FLUSH_MODE_CLEAN : MALI_CS_FLUSH_MODE_NONE;
++      enum mali_cs_other_flush_mode other_mode =
++         flush_pending_ro ? MALI_CS_OTHER_FLUSH_MODE_INVALIDATE
++                          : MALI_CS_OTHER_FLUSH_MODE_NONE;
+ 
+       panvk_per_arch(panvk_instr_begin_work)(subqueue, cmdbuf,
+                                              PANVK_INSTR_WORK_TYPE_FLUSH_CACHE);
+       cs_move32_to(b, flush_id, 0);
+-      cs_flush_caches(b, MALI_CS_FLUSH_MODE_CLEAN, MALI_CS_FLUSH_MODE_CLEAN,
+-                      MALI_CS_OTHER_FLUSH_MODE_NONE, flush_id,
++      cs_flush_caches(b, l2_mode, lsc_mode, other_mode, flush_id,
+                       cs_defer(SB_IMM_MASK, SB_ID(IMM_FLUSH)));
+       cs_wait_slot(b, SB_ID(IMM_FLUSH));
+       struct panvk_instr_end_args instr_info_flush = {
+          .flush_cache = {
+-            .l2 = MALI_CS_FLUSH_MODE_CLEAN,
+-            .lsc = MALI_CS_FLUSH_MODE_CLEAN,
+-            .other = MALI_CS_OTHER_FLUSH_MODE_NONE,
++            .l2 = l2_mode,
++            .lsc = lsc_mode,
++            .other = other_mode,
+          }};
+       panvk_per_arch(panvk_instr_end_work)(
+          subqueue, cmdbuf, PANVK_INSTR_WORK_TYPE_FLUSH_CACHE,
+@@ -364,7 +374,8 @@ panvk_per_arch(EndCommandBuffer)(VkCommandBuffer commandBuffer)
+       if (!cs_is_valid(b)) {
+          vk_command_buffer_set_error(&cmdbuf->vk,
+                                      VK_ERROR_OUT_OF_DEVICE_MEMORY);
+-      } else if (!cs_is_empty(b)) {
++      } else if (!cs_is_empty(b) ||
++                 (cmdbuf->state.pending_ro_inval_mask & BITFIELD_BIT(i))) {
+          finish_cs(cmdbuf, i, idle[i]);
+       }
+    }
+@@ -717,6 +728,38 @@ emit_barrier_insert_waits(struct cs_builder *b, struct panvk_cmd_buffer *cmdbuf,
+    }
+ }
+ 
++void
++panvk_per_arch(flush_pending_ro_inval_slow)(struct panvk_cmd_buffer *cmdbuf,
++                                            uint32_t subqueue_mask)
++{
++   uint32_t flush_mask = cmdbuf->state.pending_ro_inval_mask & subqueue_mask;
++   if (!flush_mask)
++      return;
++
++   u_foreach_bit(i, flush_mask) {
++      struct cs_builder *b = panvk_get_cs_builder(cmdbuf, i);
++      struct cs_index flush_id = cs_scratch_reg32(b, 0);
++
++      panvk_per_arch(panvk_instr_begin_work)(
++         i, cmdbuf, PANVK_INSTR_WORK_TYPE_FLUSH_CACHE);
++      cs_move32_to(b, flush_id, 0);
++      cs_flush_caches(b, MALI_CS_FLUSH_MODE_NONE, MALI_CS_FLUSH_MODE_NONE,
++                      MALI_CS_OTHER_FLUSH_MODE_INVALIDATE, flush_id,
++                      cs_defer(SB_IMM_MASK, SB_ID(IMM_FLUSH)));
++      cs_wait_slot(b, SB_ID(IMM_FLUSH));
++      struct panvk_instr_end_args instr_info_flush = {
++         .flush_cache = {
++            .l2 = MALI_CS_FLUSH_MODE_NONE,
++            .lsc = MALI_CS_FLUSH_MODE_NONE,
++            .other = MALI_CS_OTHER_FLUSH_MODE_INVALIDATE,
++         }};
++      panvk_per_arch(panvk_instr_end_work)(
++         i, cmdbuf, PANVK_INSTR_WORK_TYPE_FLUSH_CACHE, &instr_info_flush);
++   }
++
++   cmdbuf->state.pending_ro_inval_mask &= ~flush_mask;
++}
++
+ static void
+ emit_barrier_csf(struct panvk_cmd_buffer *cmdbuf, struct panvk_cs_deps deps)
+ {
+@@ -790,6 +833,21 @@ emit_barrier_csf(struct panvk_cmd_buffer *cmdbuf, struct panvk_cs_deps deps)
+          cs_wait_slots(b, deps.src[i].wait_sb_mask);
+ 
+       struct panvk_cache_flush_info cache_flush = deps.src[i].cache_flush;
++      if (panvk_lazy_inval_enabled()) {
++         if (cache_flush.l2 == MALI_CS_FLUSH_MODE_NONE &&
++             cache_flush.lsc == MALI_CS_FLUSH_MODE_NONE &&
++             cache_flush.others == MALI_CS_OTHER_FLUSH_MODE_INVALIDATE &&
++             !(wait_subqueue_mask & BITFIELD_BIT(i))) {
++            cmdbuf->state.pending_ro_inval_mask |= BITFIELD_BIT(i);
++            cache_flush.others = MALI_CS_OTHER_FLUSH_MODE_NONE;
++         } else if ((cmdbuf->state.pending_ro_inval_mask & BITFIELD_BIT(i)) &&
++                    (!panvk_cache_flush_is_nop(&cache_flush) ||
++                     (wait_subqueue_mask & BITFIELD_BIT(i)))) {
++            cache_flush.others |= MALI_CS_OTHER_FLUSH_MODE_INVALIDATE;
++            cmdbuf->state.pending_ro_inval_mask &= ~BITFIELD_BIT(i);
++         }
++      }
++
+       if (!panvk_cache_flush_is_nop(&cache_flush)) {
+          struct cs_index flush_id = cs_scratch_reg32(b, 0);
+ 
+@@ -856,6 +914,7 @@ emit_barrier_csf(struct panvk_cmd_buffer *cmdbuf, struct panvk_cs_deps deps)
+       !deps.needs_fb_barrier &&
+       deps.src[PANVK_SUBQUEUE_FRAGMENT].wait_sb_mask == dev->csf.sb.all_iters_mask &&
+       deps.src[PANVK_SUBQUEUE_FRAGMENT].cache_flush.others == MALI_CS_OTHER_FLUSH_MODE_INVALIDATE &&
++      !(cmdbuf->state.pending_ro_inval_mask & BITFIELD_BIT(PANVK_SUBQUEUE_FRAGMENT)) &&
+       deps.dst[PANVK_SUBQUEUE_FRAGMENT].wait_subqueue_mask == 0 &&
+       !cmdbuf->state.cond_render.enabled &&
+       !cmdbuf->state.cond_render.inherited;
+@@ -1263,6 +1322,8 @@ panvk_cmd_invalidate_state(struct panvk_cmd_buffer *cmdbuf)
+ 
+    vk_dynamic_graphics_state_dirty_all(&cmdbuf->vk.dynamic_graphics_state);
+    gfx_state_set_all_dirty(cmdbuf);
++   memset(&cmdbuf->state.compute, 0, sizeof(cmdbuf->state.compute));
++   compute_state_set_all_dirty(cmdbuf);
+    cmdbuf->state.frag_ro_l1_clean = false;
+ }
+ 
+@@ -1277,6 +1338,7 @@ panvk_per_arch(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
+       return;
+ 
+    panvk_per_arch(flush_tess_coalesce)(primary);
++   panvk_cmd_flush_ro_inval(primary, BITFIELD_MASK(PANVK_SUBQUEUE_COUNT));
+ 
+    /* Write out any pending seqno changes to registers before calling
+     * secondary command buffers. */
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_dispatch.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_dispatch.c
+index 9bd7086..2f6bcad 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_dispatch.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_dispatch.c
+@@ -449,6 +449,7 @@ panvk_per_arch(CmdDispatchBase)(VkCommandBuffer commandBuffer,
+ {
+    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+    panvk_per_arch(flush_tess_coalesce)(cmdbuf);
++   panvk_cmd_flush_ro_inval(cmdbuf, BITFIELD_BIT(PANVK_SUBQUEUE_COMPUTE));
+    const struct panvk_shader_variant *shader =
+       panvk_shader_only_variant(cmdbuf->state.compute.shader);
+    struct panvk_dispatch_info info = {
+@@ -487,6 +488,7 @@ panvk_per_arch(CmdDispatchIndirect)(VkCommandBuffer commandBuffer,
+    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+    VK_FROM_HANDLE(panvk_buffer, buffer, _buffer);
+    panvk_per_arch(flush_tess_coalesce)(cmdbuf);
++   panvk_cmd_flush_ro_inval(cmdbuf, BITFIELD_BIT(PANVK_SUBQUEUE_COMPUTE));
+    uint64_t buffer_gpu = panvk_buffer_gpu_ptr(buffer, offset);
+    struct panvk_dispatch_info info = {
+       .indirect.buffer_dev_addr = buffer_gpu,
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index 08d317a..45e305c 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -4837,6 +4837,11 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
+       return;
+ 
+    cmdbuf->state.frag_ro_l1_clean = false;
++   panvk_cmd_flush_ro_inval(
++      cmdbuf, BITFIELD_BIT(PANVK_SUBQUEUE_VERTEX_TILER) |
++                 ((cmdbuf->state.gfx.gs.shader || cmdbuf->state.gfx.tess.tes)
++                     ? BITFIELD_BIT(PANVK_SUBQUEUE_COMPUTE)
++                     : 0));
+ 
+    if (!draw.indirect.buffer_dev_addr)
+       panvk_stats_add_draw(&cmdbuf->state.gfx, &cmdbuf->vk.dynamic_graphics_state, &draw);
+@@ -5921,6 +5926,7 @@ cs_emit_static_fragment_state(struct cs_builder *b,
+ static VkResult
+ issue_fragment_jobs(struct panvk_cmd_buffer *cmdbuf)
+ {
++   panvk_cmd_flush_ro_inval(cmdbuf, BITFIELD_BIT(PANVK_SUBQUEUE_FRAGMENT));
+    cmdbuf->state.frag_ro_l1_clean = false;
+    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+    const struct cs_tracing_ctx *tracing_ctx =
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_event.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_event.c
+index 28c565b..caa8411 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_event.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_event.c
+@@ -134,6 +134,8 @@ panvk_per_arch(CmdSetEvent2)(VkCommandBuffer commandBuffer, VkEvent _event,
+       }
+    }
+ 
++   panvk_cmd_flush_ro_inval(cmdbuf, BITFIELD_MASK(PANVK_SUBQUEUE_COUNT));
++
+    for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
+       struct cs_builder *b = panvk_get_cs_builder(cmdbuf, i);
+       uint32_t sb_mask = deps.src[i].wait_sb_mask;
+@@ -176,6 +178,7 @@ cmd_wait_event(struct panvk_cmd_buffer *cmdbuf, struct panvk_event *event,
+    struct panvk_cs_deps deps = {0};
+ 
+    cmdbuf->state.frag_ro_l1_clean = false;
++   panvk_cmd_flush_ro_inval(cmdbuf, BITFIELD_MASK(PANVK_SUBQUEUE_COUNT));
+ 
+    panvk_per_arch(add_cs_deps)(cmdbuf, info, &deps, false);
+ 
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_precomp.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_precomp.c
+index 4c9af08..0d8d46d 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_precomp.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_precomp.c
+@@ -34,6 +34,7 @@ panvk_per_arch(dispatch_precomp)(struct panvk_precomp_ctx *ctx,
+    cmdbuf->state.frag_ro_l1_clean = false;
+    const enum panvk_subqueue_id subq =
+       ctx->on_vt ? PANVK_SUBQUEUE_VERTEX_TILER : PANVK_SUBQUEUE_COMPUTE;
++   panvk_cmd_flush_ro_inval(cmdbuf, BITFIELD_BIT(subq));
+    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+    struct panvk_physical_device *phys_dev =
+       to_panvk_physical_device(dev->vk.physical);
+diff --git a/src/panfrost/vulkan/panvk_cmd_desc_state.h b/src/panfrost/vulkan/panvk_cmd_desc_state.h
+index 87fd3ad..e20a654 100644
+--- a/src/panfrost/vulkan/panvk_cmd_desc_state.h
++++ b/src/panfrost/vulkan/panvk_cmd_desc_state.h
+@@ -64,6 +64,7 @@ struct panvk_push_set {
+ 
+ struct panvk_descriptor_state {
+    const struct panvk_descriptor_set *sets[MAX_SETS];
++   uint32_t bound_gen[MAX_SETS];
+    struct panvk_descriptor_set *push_sets[MAX_SETS];
+    BITSET_DECLARE(dirty_push_sets, MAX_SETS);
+ 
+diff --git a/src/panfrost/vulkan/panvk_cmd_dispatch.h b/src/panfrost/vulkan/panvk_cmd_dispatch.h
+index 1a98267..a99d602 100644
+--- a/src/panfrost/vulkan/panvk_cmd_dispatch.h
++++ b/src/panfrost/vulkan/panvk_cmd_dispatch.h
+@@ -40,6 +40,9 @@ struct panvk_cmd_compute_state {
+ #define compute_state_clear_all_dirty(__cmdbuf)                                \
+    BITSET_ZERO((__cmdbuf)->state.compute.dirty)
+ 
++#define compute_state_set_all_dirty(__cmdbuf)                                  \
++   BITSET_ONES((__cmdbuf)->state.compute.dirty)
++
+ #define clear_dirty_after_dispatch(__cmdbuf)                                   \
+    do {                                                                        \
+       compute_state_clear_all_dirty(__cmdbuf);                                 \
+diff --git a/src/panfrost/vulkan/panvk_descriptor_set.h b/src/panfrost/vulkan/panvk_descriptor_set.h
+index 4da2625..9c14e7a 100644
+--- a/src/panfrost/vulkan/panvk_descriptor_set.h
++++ b/src/panfrost/vulkan/panvk_descriptor_set.h
+@@ -13,6 +13,7 @@
+ #include <stdint.h>
+ 
+ #include "util/bitset.h"
++#include "util/u_atomic.h"
+ #include "util/vma.h"
+ 
+ #include "panvk_macros.h"
+@@ -58,8 +59,16 @@ struct panvk_descriptor_set {
+ 
+    /* Includes adjustment for variable-sized descriptors */
+    unsigned desc_count;
++   uint32_t gen;
+ };
+ 
++static inline void
++panvk_descriptor_set_bump_gen(struct panvk_descriptor_set *set)
++{
++   if (unlikely(p_atomic_inc_return(&set->gen) == 0))
++      p_atomic_cmpxchg(&set->gen, 0, 1);
++}
++
+ VK_DEFINE_NONDISP_HANDLE_CASTS(panvk_descriptor_set, base, VkDescriptorSet,
+                                VK_OBJECT_TYPE_DESCRIPTOR_SET)
+ 
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index 9211f03..593a8ba 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -354,8 +354,16 @@ get_device_heaps(struct panvk_physical_device *device,
+    int host_coherent_not_cached_idx = -1;
+    int host_cached_not_coherent_idx = -1;
+ 
++   float heap_percent = instance->drirc.misc.heap_memory_percent;
++   if (pan_kmod_dev_is_kbase(device->kmod.dev) &&
++       heap_percent == OS_GPU_HEAP_SIZE_HEURISTIC) {
++      int64_t pct = debug_get_num_option("PANVK_KBASE_HEAP_PERCENT", 100);
++      int kbase_pct = (int)CLAMP(pct, 1, 100);
++      heap_percent = kbase_pct / 100.0f;
++   }
++
+    const uint64_t heap_size =
+-      os_get_gpu_heap_size(instance->drirc.misc.heap_memory_percent,
++      os_get_gpu_heap_size(heap_percent,
+                            &instance->drirc.misc.heap_memory_percent);
+ 
+    device->memory.heap_count = 1;
+@@ -1196,6 +1204,30 @@ panvk_get_max_buffer_size(const struct panvk_physical_device *device)
+    return MIN2(max_desc_size, device->memory.max_supported_va);
+ }
+ 
++bool
++panvk_lazy_inval_enabled(void)
++{
++   static int v = -1;
++   int cached = p_atomic_read_relaxed(&v);
++   if (unlikely(cached < 0)) {
++      cached = debug_get_bool_option("PANVK_LAZY_INVAL", true) ? 1 : 0;
++      p_atomic_set(&v, cached);
++   }
++   return cached != 0;
++}
++
++bool
++panvk_bind_skip_enabled(void)
++{
++   static int v = -1;
++   int cached = p_atomic_read_relaxed(&v);
++   if (unlikely(cached < 0)) {
++      cached = debug_get_bool_option("PANVK_BIND_SKIP", true) ? 1 : 0;
++      p_atomic_set(&v, cached);
++   }
++   return cached != 0;
++}
++
+ static VkFormatFeatureFlags2
+ get_image_format_sample_counts(struct panvk_physical_device *physical_device,
+                                VkFormat format)
+diff --git a/src/panfrost/vulkan/panvk_physical_device.h b/src/panfrost/vulkan/panvk_physical_device.h
+index 4852a20..a787c0b 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.h
++++ b/src/panfrost/vulkan/panvk_physical_device.h
+@@ -128,6 +128,9 @@ panvk_get_max_resource_size(const struct panvk_physical_device *device);
+ VkDeviceSize
+ panvk_get_max_buffer_size(const struct panvk_physical_device *device);
+ 
++bool panvk_lazy_inval_enabled(void);
++bool panvk_bind_skip_enabled(void);
++
+ #ifdef PAN_ARCH
+ void panvk_per_arch(get_physical_device_extensions)(
+    const struct panvk_physical_device *device,
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_desc_state.c b/src/panfrost/vulkan/panvk_vX_cmd_desc_state.c
+index de94d52..5b32a60 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_desc_state.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_desc_state.c
+@@ -16,6 +16,7 @@
+ #include "panvk_cmd_buffer.h"
+ #include "panvk_cmd_desc_state.h"
+ #include "panvk_entrypoints.h"
++#include "panvk_physical_device.h"
+ 
+ #include "pan_pool.h"
+ 
+@@ -25,32 +26,48 @@
+ #include "vk_command_buffer.h"
+ #include "vk_command_pool.h"
+ 
+-static void
++static bool
+ cmd_desc_state_bind_sets(struct panvk_descriptor_state *desc_state,
+                          const VkBindDescriptorSetsInfoKHR *info)
+ {
++   const bool bind_skip = panvk_bind_skip_enabled();
++   bool changed = !bind_skip;
+    unsigned dynoffset_idx = 0;
+    for (unsigned i = 0; i < info->descriptorSetCount; ++i) {
+       unsigned set_idx = i + info->firstSet;
+       VK_FROM_HANDLE(panvk_descriptor_set, set, info->pDescriptorSets[i]);
+-
+-      /* Invalidate the push set. */
+-      if (desc_state->sets[set_idx] &&
+-          desc_state->sets[set_idx] == desc_state->push_sets[set_idx])
+-         desc_state->push_sets[set_idx]->descs.dev = 0;
+-
+-      desc_state->sets[set_idx] = set;
++      const uint32_t new_gen =
++         set ? (uint32_t)p_atomic_read_relaxed(&set->gen) : 0;
++
++      if (desc_state->sets[set_idx] != set ||
++          desc_state->bound_gen[set_idx] != new_gen) {
++         /* Invalidate the push set. */
++         if (desc_state->sets[set_idx] &&
++             desc_state->sets[set_idx] == desc_state->push_sets[set_idx])
++            desc_state->push_sets[set_idx]->descs.dev = 0;
++
++         desc_state->sets[set_idx] = set;
++         desc_state->bound_gen[set_idx] = new_gen;
++         changed = true;
++      }
+ 
+       if (set) {
+          for (unsigned b = 0; b < set->layout->dyn_buf_count; b++) {
+-            desc_state->dyn_buf_offsets[set_idx][b] =
+-               info->pDynamicOffsets[dynoffset_idx++];
++            uint32_t off = info->pDynamicOffsets[dynoffset_idx++];
++            if (desc_state->dyn_buf_offsets[set_idx][b] != off) {
++               desc_state->dyn_buf_offsets[set_idx][b] = off;
++               changed = true;
++            }
++         }
++         if (desc_state->dyn_ssbos[set_idx] != set->layout->dyn_ssbos) {
++            desc_state->dyn_ssbos[set_idx] = set->layout->dyn_ssbos;
++            changed = true;
+          }
+-         desc_state->dyn_ssbos[set_idx] = set->layout->dyn_ssbos;
+       }
+    }
+ 
+    assert(dynoffset_idx == info->dynamicOffsetCount);
++   return changed;
+ }
+ 
+ static struct panvk_push_set *
+@@ -133,6 +150,7 @@ cmd_get_push_desc_set(struct vk_command_buffer *vk_cmdbuf,
+ 
+    /* Pushing descriptors replaces whatever sets are bound */
+    desc_state->sets[set_idx] = set;
++   desc_state->bound_gen[set_idx] = 0;
+ 
+    BITSET_SET(desc_state->dirty_push_sets, set_idx);
+    return set;
+@@ -416,22 +434,30 @@ panvk_per_arch(CmdBindDescriptorSets2KHR)(
+ {
+    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+ 
+-   panvk_per_arch(flush_tess_coalesce)(cmdbuf);
++   bool gfx_changed = false;
++   bool compute_changed = false;
+ 
+    /* TODO: Invalidate only if the shader tables are disturbed */
+    if (pBindDescriptorSetsInfo->stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS) {
+-      cmd_desc_state_bind_sets(&cmdbuf->state.gfx.desc_state,
+-                               pBindDescriptorSetsInfo);
+-
+-      gfx_state_set_dirty(cmdbuf, DESC_STATE);
++      gfx_changed = cmd_desc_state_bind_sets(&cmdbuf->state.gfx.desc_state,
++                                             pBindDescriptorSetsInfo);
+    }
+ 
+    if (pBindDescriptorSetsInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) {
+-      cmd_desc_state_bind_sets(&cmdbuf->state.compute.desc_state,
+-                               pBindDescriptorSetsInfo);
++      compute_changed = cmd_desc_state_bind_sets(&cmdbuf->state.compute.desc_state,
++                                                 pBindDescriptorSetsInfo);
++   }
++
++   if (!gfx_changed && !compute_changed)
++      return;
++
++   panvk_per_arch(flush_tess_coalesce)(cmdbuf);
++
++   if (gfx_changed)
++      gfx_state_set_dirty(cmdbuf, DESC_STATE);
+ 
++   if (compute_changed)
+       compute_state_set_dirty(cmdbuf, DESC_STATE);
+-   }
+ }
+ 
+ #if PAN_ARCH >= 9
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+index 7d840fd..2660daa 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+@@ -9,6 +9,7 @@
+ #include "panvk_cmd_buffer.h"
+ #include "panvk_device_memory.h"
+ #include "panvk_entrypoints.h"
++#include "panvk_physical_device.h"
+ 
+ #include "kmod/kbase_kmod.h"
+ #include "pan_desc.h"
+@@ -1165,7 +1166,8 @@ panvk_per_arch(CmdBindVertexBuffers2)(VkCommandBuffer commandBuffer,
+       }
+    }
+ 
+-   if (!changed && cmdbuf->state.gfx.vb.count >= firstBinding + bindingCount)
++   if (panvk_bind_skip_enabled() && !changed &&
++       cmdbuf->state.gfx.vb.count >= firstBinding + bindingCount)
+       return;
+ 
+    panvk_per_arch(flush_tess_coalesce)(cmdbuf);
+diff --git a/src/panfrost/vulkan/panvk_vX_descriptor_set.c b/src/panfrost/vulkan/panvk_vX_descriptor_set.c
+index 2c4357f..20028c0 100644
+--- a/src/panfrost/vulkan/panvk_vX_descriptor_set.c
++++ b/src/panfrost/vulkan/panvk_vX_descriptor_set.c
+@@ -72,6 +72,7 @@ write_desc_data(struct panvk_descriptor_set *set, uint32_t binding,
+ 
+    set->descs.dirty_min = MIN2(set->descs.dirty_min, offset_B);
+    set->descs.dirty_max = MAX2(set->descs.dirty_max, offset_B + desc_size);
++   panvk_descriptor_set_bump_gen(set);
+ }
+ 
+ #define write_desc(set, binding, elem, desc, subdesc)                          \
+@@ -298,6 +299,7 @@ write_dynamic_buffer_desc(struct panvk_descriptor_set *set,
+ 
+    set->dyn_bufs[dyn_buf_idx].dev_addr = dev_addr;
+    set->dyn_bufs[dyn_buf_idx].size = range;
++   panvk_descriptor_set_bump_gen(set);
+ }
+ 
+ static void
+@@ -640,6 +642,7 @@ panvk_desc_pool_allocate_set(struct panvk_descriptor_pool *pool,
+    }
+    set->descs.dirty_min = SIZE_MAX;
+    set->descs.dirty_max = 0;
++   set->gen = 1;
+    desc_set_write_immutable_samplers(set, variable_count);
+    BITSET_CLEAR(pool->free_sets, first_free_set - 1);
+ 
+@@ -881,6 +884,7 @@ panvk_descriptor_set_copy(const VkCopyDescriptorSet *copy)
+          &dst_set->dyn_bufs[dst_dyn_buf_idx],
+          &src_set->dyn_bufs[src_dyn_buf_idx],
+          copy->descriptorCount * sizeof(dst_set->dyn_bufs[dst_dyn_buf_idx]));
++      panvk_descriptor_set_bump_gen(dst_set);
+       break;
+    }
+ 
+-- 
+2.55.0
+

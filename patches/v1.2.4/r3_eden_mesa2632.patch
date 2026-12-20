@@ -1,0 +1,215 @@
+From 1185472e86aff4ad9c079824f2f46fea095d84c8 Mon Sep 17 00:00:00 2001
+From: dcortez <davidvega7u7@local>
+Date: Sat, 19 Dec 2026 18:12:24 -0600
+Subject: [PATCH 2/3] panvk: backport Mesa 26.3.2 fixes and add Eden compat
+ toggles
+
+- csf/panvk_vX_exception_handler.c: flush stores after copy_fbd() and
+  zero-initialize flush_id before cs_flush_caches() (VRS is not yet
+  present on this branch).
+- panvk_vX_descriptor_set.c: fix consecutive Bifrost IUB updates
+  (cfg.entries = DIV_ROUND_UP(iub_size_dev, 16) + desc_offset bounds
+  check in write_desc_data), and fix panvk_descriptor_set_copy() for
+  VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER (separate texture/sampler
+  subdescriptor plane copies honoring immutable_samplers).
+- panvk_descriptor_set_layout.h / panvk_vX_descriptor_set_layout.c: track
+  and hash immutable_sampler_count and per-sampler desc_count in the
+  layout BLAKE3 key.
+- panvk_vX_physical_device.c: add PANVK_SHADER_FLOAT64 and
+  PANVK_SHADER_OBJECT runtime toggles (default true) for Eden A/B
+  testing (5551 alpha-first formats, BDA captureReplay=false, and
+  PANVK_CMD_POOL_AUTOTRIM are already present in the baseline).
+---
+ .../vulkan/csf/panvk_vX_exception_handler.c   |  5 ++-
+ .../vulkan/panvk_descriptor_set_layout.h      |  1 +
+ src/panfrost/vulkan/panvk_vX_descriptor_set.c | 33 +++++++++++++++++--
+ .../vulkan/panvk_vX_descriptor_set_layout.c   | 21 +++++++++---
+ .../vulkan/panvk_vX_physical_device.c         |  6 ++--
+ 5 files changed, 54 insertions(+), 12 deletions(-)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_exception_handler.c b/src/panfrost/vulkan/csf/panvk_vX_exception_handler.c
+index 2cde4d2..6337bbb 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_exception_handler.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_exception_handler.c
+@@ -264,6 +264,7 @@ generate_tiler_oom_handler(struct panvk_device *dev,
+ 
+          copy_fbd(&b, has_zs_ext, rt_count, current_fbd_ptr_reg, ir_descs_ptr,
+                   scratch_fbd_ptr_reg);
++         cs_flush_stores(&b);
+ 
+ #if PAN_ARCH >= 14
+          /* Emit the scratch fbd layer state. */
+@@ -331,6 +332,7 @@ generate_tiler_oom_handler(struct panvk_device *dev,
+              */
+             copy_fbd(&b, has_zs_ext, rt_count, current_fbd_ptr_reg,
+                      ir_descs_ptr, final_fbd_ptr);
++            cs_flush_stores(&b);
+ 
+             cs_add_imm64(&b, final_fbd_ptr, final_fbd_ptr, fbd_size);
+             cs_add_imm64(&b, current_fbd_ptr_reg, current_fbd_ptr_reg,
+@@ -349,7 +351,8 @@ generate_tiler_oom_handler(struct panvk_device *dev,
+       cs_wait_slot(&b, SB_ID(LS));
+ 
+       /* We need to flush the texture caches so future preloads see the new
+-       * content. */
++       * content. copy_fbd() above overwrites scratch r0 (flush_id), so restore 0. */
++      cs_move32_to(&b, flush_id, 0);
+       cs_flush_caches(&b, MALI_CS_FLUSH_MODE_NONE, MALI_CS_FLUSH_MODE_NONE,
+                       MALI_CS_OTHER_FLUSH_MODE_INVALIDATE, flush_id,
+                       cs_defer(SB_IMM_MASK, SB_ID(IMM_FLUSH)));
+diff --git a/src/panfrost/vulkan/panvk_descriptor_set_layout.h b/src/panfrost/vulkan/panvk_descriptor_set_layout.h
+index e59c89e..88426d3 100644
+--- a/src/panfrost/vulkan/panvk_descriptor_set_layout.h
++++ b/src/panfrost/vulkan/panvk_descriptor_set_layout.h
+@@ -108,6 +108,7 @@ struct panvk_descriptor_set_layout {
+    VkDescriptorSetLayoutCreateFlagBits flags;
+    unsigned desc_count;
+    unsigned dyn_buf_count;
++   uint32_t immutable_sampler_count;
+ 
+    /* Bitmask of which dynamic buffers are SSBOs */
+    uint32_t dyn_ssbos;
+diff --git a/src/panfrost/vulkan/panvk_vX_descriptor_set.c b/src/panfrost/vulkan/panvk_vX_descriptor_set.c
+index 642d0bb..2c4357f 100644
+--- a/src/panfrost/vulkan/panvk_vX_descriptor_set.c
++++ b/src/panfrost/vulkan/panvk_vX_descriptor_set.c
+@@ -63,7 +63,7 @@ write_desc_data(struct panvk_descriptor_set *set, uint32_t binding,
+    uint32_t index = panvk_get_desc_index(binding_layout, elem, subdesc);
+ 
+    assert(index < set->layout->desc_count);
+-   assert(index + DIV_ROUND_UP(desc_size, PANVK_DESCRIPTOR_SIZE) <=
++   assert(index + DIV_ROUND_UP(desc_offset + desc_size, PANVK_DESCRIPTOR_SIZE) <=
+           set->layout->desc_count);
+ 
+    uint32_t offset_B = desc_offset + index * PANVK_DESCRIPTOR_SIZE;
+@@ -561,7 +561,7 @@ panvk_init_iub(struct panvk_descriptor_set *set, uint32_t binding,
+ 
+    pan_pack(&padded_desc.ubo, UNIFORM_BUFFER, cfg) {
+       cfg.pointer = iub_data_dev;
+-      cfg.entries = iub_size_dev;
++      cfg.entries = DIV_ROUND_UP(iub_size_dev, 16);
+    }
+    write_desc(set, binding, 0, &padded_desc, NO_SUBDESC);
+ #else
+@@ -822,8 +822,35 @@ panvk_descriptor_set_copy(const VkCopyDescriptorSet *copy)
+    assert(dst_binding_layout->type == src_binding_layout->type || src_mutable || dst_mutable);
+ 
+    switch (src_binding_layout->type) {
+-   case VK_DESCRIPTOR_TYPE_SAMPLER:
+    case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
++      for (uint32_t i = 0; i < copy->descriptorCount; i++) {
++         uint32_t tex_count = MIN2(src_binding_layout->textures_per_desc,
++                                   dst_binding_layout->textures_per_desc);
++         for (uint8_t plane = 0; plane < tex_count; plane++) {
++            const void *src = get_desc_slot_ptr(src_set, copy->srcBinding,
++                                                copy->srcArrayElement + i,
++                                                TEX_SUBDESC(plane));
++            write_desc_data(dst_set, copy->dstBinding,
++                            copy->dstArrayElement + i, TEX_SUBDESC(plane), 0,
++                            src, PANVK_DESCRIPTOR_SIZE);
++         }
++         if (!dst_binding_layout->immutable_samplers) {
++            uint32_t smp_count = MIN2(src_binding_layout->samplers_per_desc,
++                                      dst_binding_layout->samplers_per_desc);
++            for (uint8_t plane = 0; plane < smp_count; plane++) {
++               const void *src = get_desc_slot_ptr(src_set, copy->srcBinding,
++                                                   copy->srcArrayElement + i,
++                                                   SAMPLER_SUBDESC(plane));
++               write_desc_data(dst_set, copy->dstBinding,
++                               copy->dstArrayElement + i,
++                               SAMPLER_SUBDESC(plane), 0, src,
++                               PANVK_DESCRIPTOR_SIZE);
++            }
++         }
++      }
++      break;
++
++   case VK_DESCRIPTOR_TYPE_SAMPLER:
+    case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+    case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+    case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+diff --git a/src/panfrost/vulkan/panvk_vX_descriptor_set_layout.c b/src/panfrost/vulkan/panvk_vX_descriptor_set_layout.c
+index ecd1b3c..4f3bc35 100644
+--- a/src/panfrost/vulkan/panvk_vX_descriptor_set_layout.c
++++ b/src/panfrost/vulkan/panvk_vX_descriptor_set_layout.c
+@@ -203,6 +203,7 @@ panvk_per_arch(CreateDescriptorSetLayout)(
+    layout->desc_count = desc_idx;
+    layout->dyn_buf_count = dyn_buf_idx;
+    layout->dyn_ssbos = dyn_ssbos;
++   layout->immutable_sampler_count = immutable_sampler_count;
+ 
+    struct mesa_blake3 hash_ctx;
+    _mesa_blake3_init(&hash_ctx);
+@@ -213,6 +214,8 @@ panvk_per_arch(CreateDescriptorSetLayout)(
+                        sizeof(layout->desc_count));
+    _mesa_blake3_update(&hash_ctx, &layout->dyn_buf_count,
+                        sizeof(layout->dyn_buf_count));
++   _mesa_blake3_update(&hash_ctx, &layout->immutable_sampler_count,
++                       sizeof(layout->immutable_sampler_count));
+ 
+    for (uint32_t b = 0; b < num_bindings; b++) {
+       _mesa_blake3_update(&hash_ctx, &layout->bindings[b].type,
+@@ -226,16 +229,24 @@ panvk_per_arch(CreateDescriptorSetLayout)(
+       _mesa_blake3_update(&hash_ctx, &layout->bindings[b].samplers_per_desc,
+                           sizeof(layout->bindings[b].samplers_per_desc));
+ 
++      bool has_immutable_samplers = layout->bindings[b].immutable_samplers != NULL;
++      _mesa_blake3_update(&hash_ctx, &has_immutable_samplers,
++                          sizeof(has_immutable_samplers));
++
+       if (layout->bindings[b].immutable_samplers != NULL) {
+          for (uint32_t i = 0; i < layout->bindings[b].desc_count; i++) {
+             const struct panvk_sampler *sampler =
+                layout->bindings[b].immutable_samplers[i];
+ 
+-            /* We zalloc the object, so it's safe to hash the whole thing */
+-            if (sampler != NULL && sampler->vk.ycbcr_conversion != NULL)
+-               _mesa_blake3_update(&hash_ctx,
+-                                   &sampler->vk.ycbcr_conversion->state,
+-                                   sizeof(sampler->vk.ycbcr_conversion->state));
++            if (sampler != NULL) {
++               _mesa_blake3_update(&hash_ctx, &sampler->desc_count,
++                                   sizeof(sampler->desc_count));
++               /* We zalloc the object, so it's safe to hash the whole thing */
++               if (sampler->vk.ycbcr_conversion != NULL)
++                  _mesa_blake3_update(&hash_ctx,
++                                      &sampler->vk.ycbcr_conversion->state,
++                                      sizeof(sampler->vk.ycbcr_conversion->state));
++            }
+          }
+       }
+    }
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index 2408d60..1e9e759 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -228,7 +228,7 @@ panvk_per_arch(get_physical_device_extensions)(
+       .EXT_separate_stencil_usage = true,
+       .EXT_shader_atomic_float = true,
+       .EXT_shader_atomic_float2 = true,
+-      .EXT_shader_object = PAN_ARCH >= 9,
++      .EXT_shader_object = PAN_ARCH >= 9 && debug_get_bool_option("PANVK_SHADER_OBJECT", true),
+       .EXT_shader_demote_to_helper_invocation = true,
+       .EXT_shader_image_atomic_int64 = PAN_ARCH >= 9,
+       .EXT_shader_module_identifier = true,
+@@ -399,7 +399,7 @@ panvk_per_arch(get_physical_device_features)(
+       /* Per fragment, see panvk_nir_lower_clip_cull_fs. */
+       .shaderClipDistance = true,
+       .shaderCullDistance = true,
+-      .shaderFloat64 = PAN_ARCH >= 9,
++      .shaderFloat64 = PAN_ARCH >= 9 && debug_get_bool_option("PANVK_SHADER_FLOAT64", true),
+       .shaderInt64 = true,
+       .shaderInt16 = true,
+       .shaderResourceResidency = false,
+@@ -733,7 +733,7 @@ panvk_per_arch(get_physical_device_features)(
+       .shaderModuleIdentifier = true,
+ 
+       /* VK_EXT_shader_replicated_composites */
+-      .shaderObject = PAN_ARCH >= 9,
++      .shaderObject = PAN_ARCH >= 9 && debug_get_bool_option("PANVK_SHADER_OBJECT", true),
+       .shaderReplicatedComposites = true,
+ 
+       /* VK_EXT_shader_uniform_buffer_unsized_array */
+-- 
+2.55.0
+

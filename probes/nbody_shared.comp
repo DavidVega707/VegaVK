@@ -1,0 +1,54 @@
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer PosIn {
+    vec4 pos_in[];
+};
+
+layout(std430, set = 0, binding = 1) writeonly buffer PosOut {
+    vec4 pos_out[];
+};
+
+layout(push_constant) uniform PushConstants {
+    float dt;
+    uint N;
+    float eps2;
+    uint iter;
+} pc;
+
+shared vec4 tile[64];
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint lid = gl_LocalInvocationID.x;
+
+    vec4 self = (gid < pc.N) ? pos_in[gid] : vec4(0.0);
+    vec3 vel = vec3(0.0);
+
+    uint tiles = (pc.N + 63u) / 64u;
+    for (uint it = 0u; it < pc.iter; ++it) {
+        vec3 acc = vec3(0.0);
+        for (uint t = 0u; t < tiles; ++t) {
+            uint idx = t * 64u + lid;
+            tile[lid] = (idx < pc.N) ? pos_in[idx] : vec4(0.0);
+            barrier();
+
+            for (uint j = 0u; j < 64u; ++j) {
+                vec4 other = tile[j];
+                vec3 r = other.xyz - self.xyz;
+                float dist2 = dot(r, r) + pc.eps2;
+                float inv_dist = inversesqrt(dist2);
+                float inv_dist3 = inv_dist * inv_dist * inv_dist;
+                acc += r * (other.w * inv_dist3);
+            }
+            barrier();
+        }
+        vel += acc * pc.dt;
+        self.xyz += vel * pc.dt;
+    }
+
+    if (gid < pc.N) {
+        pos_out[gid] = self;
+    }
+}
