@@ -1,0 +1,433 @@
+diff --git a/src/panfrost/compiler/bifrost/bifrost_nir.c b/src/panfrost/compiler/bifrost/bifrost_nir.c
+index a0dd1e7..0baff94 100644
+--- a/src/panfrost/compiler/bifrost/bifrost_nir.c
++++ b/src/panfrost/compiler/bifrost/bifrost_nir.c
+@@ -1515,7 +1515,7 @@ bifrost_make_unified_idvs_shader(nir_shader *nir)
+    b->cursor = nir_before_impl(impl);
+    nir_def *shader_output = nir_load_shader_output_pan(b);
+ 
+-   nir_block *out_blocks[VA_SHADER_OUTPUT_COUNT] = {NULL};
++   nir_if *out_ifs[VA_SHADER_OUTPUT_COUNT] = {NULL};
+ 
+    for (enum va_shader_output out = 0; out < VA_SHADER_OUTPUT_COUNT; ++out) {
+       nir_def *cond =
+@@ -1525,21 +1525,22 @@ bifrost_make_unified_idvs_shader(nir_shader *nir)
+                                      NULL);
+       nir_pop_if(b, NULL);
+ 
+-      out_blocks[out] = nir_if_first_then_block(nif);
++      out_ifs[out] = nif;
+    }
+ 
+    /* After messing around with the CFG, reindex blocks. */
+    nir_index_blocks(impl);
+ 
+    /* This is more or less what nir_inline_sysval does, except that it uses a
+-    * different constant depending on which of the out_blocks the intrinsic
++    * different constant depending on which of the copies the intrinsic
+     * instruction is in.
++    *
++    * Every block of a copy is walked, not only its first: the output stores
++    * and the load_shader_output_pan that guards them come after the shader's
++    * own control flow (pan_nir_lower_vs_outputs puts them at the end).
+     */
+    for (enum va_shader_output out = 0; out < VA_SHADER_OUTPUT_COUNT; ++out) {
+-      nir_block *out_block = out_blocks[out];
+-      assert(out_block);
+-
+-      nir_foreach_block_in_cf_node_safe(block, &out_block->cf_node) {
++      nir_foreach_block_in_cf_node_safe(block, &out_ifs[out]->cf_node) {
+          nir_foreach_instr_safe(instr, block) {
+             if (instr->type != nir_instr_type_intrinsic)
+                continue;
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index 45e305c..8d9ba22 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -1704,6 +1704,162 @@ invalidate_unselected_crc_rts(struct cs_builder *b,
+    }
+ }
+ 
++static bool
++fb_store_rts_alias(const struct pan_fb_store_target *a,
++                   const struct pan_fb_store_target *b)
++{
++   if (!a->store || !b->store || !a->iview || !b->iview)
++      return false;
++
++   const struct pan_image_view *iva = a->iview;
++   const struct pan_image_view *ivb = b->iview;
++   const struct pan_image_plane_ref pa = pan_image_view_get_color_plane(iva);
++   const struct pan_image_plane_ref pb = pan_image_view_get_color_plane(ivb);
++
++   if (!pa.image || !pb.image)
++      return false;
++
++   /* Compare the underlying image, never a coincident allocation address. */
++   return pa.image == pb.image && pa.plane_idx == pb.plane_idx &&
++          iva->format == ivb->format && iva->dim == ivb->dim &&
++          iva->nr_samples == ivb->nr_samples &&
++          iva->first_level == iva->last_level &&
++          ivb->first_level == ivb->last_level &&
++          iva->first_level == ivb->first_level &&
++          iva->first_layer_or_z_slice == iva->last_layer_or_z_slice &&
++          ivb->first_layer_or_z_slice == ivb->last_layer_or_z_slice &&
++          iva->first_layer_or_z_slice == ivb->first_layer_or_z_slice &&
++          !memcmp(iva->swizzle, ivb->swizzle, sizeof(iva->swizzle));
++}
++
++static uint8_t
++fb_find_aliased_store_rts(const struct pan_fb_layout *fb,
++                          const struct pan_fb_store *store)
++{
++   if (!store || fb->rt_count <= 1)
++      return 0;
++
++   uint8_t mask = 0;
++   for (unsigned i = 0; i < fb->rt_count; i++) {
++      for (unsigned j = i + 1; j < fb->rt_count; j++) {
++         if (fb_store_rts_alias(&store->rts[i], &store->rts[j]))
++            mask |= BITFIELD_BIT(i) | BITFIELD_BIT(j);
++      }
++   }
++   return mask;
++}
++
++/* Legacy emulator compatibility. Never change CRC policy after the ring
++ * reservation. Skip any group whose main and spill stores differ. */
++static bool
++vega_rt_eligible(const struct panvk_rendering_state *r, unsigned i)
++{
++   const struct pan_fb_store_target *a = &r->fb.store.rts[i];
++   const struct pan_fb_store_target *b = &r->fb.spill.store.rts[i];
++   const struct pan_fb_load_target *l = &r->fb.load.rts[i];
++   return a->store && b->store && a->iview && a->iview == b->iview &&
++          !a->always && !b->always && !a->crc_header_addr && !b->crc_header_addr &&
++          a->msaa == PAN_FB_MSAA_COPY_ALL && b->msaa == PAN_FB_MSAA_COPY_ALL &&
++          l->iview == a->iview && l->in_bounds_load == PAN_FB_LOAD_IMAGE &&
++          l->border_load == PAN_FB_LOAD_IMAGE && !l->always &&
++          !r->fb.resolve.rts[i].iview &&
++          (a->iview->format == PIPE_FORMAT_R8G8B8A8_SRGB ||
++           a->iview->format == PIPE_FORMAT_R8G8B8A8_UNORM);
++}
++
++static void
++patch_aliased_rt_stores(struct panvk_cmd_buffer *cmdbuf)
++{
++   struct panvk_rendering_state *render = &cmdbuf->state.gfx.render;
++   if (!render->rt_alias_mask || !render->fbds.cpu)
++      return;
++
++   const struct pan_fb_layout *fb = &render->fb.layout;
++   const struct pan_fb_store *store = &render->fb.store;
++   const uint8_t written = render->rt_written_mask;
++   uint8_t disable_mask = 0;
++   uint8_t visited = 0;
++   for (unsigned i = 0; i < fb->rt_count; i++) {
++      if (!(render->rt_alias_mask & BITFIELD_BIT(i)) ||
++          (visited & BITFIELD_BIT(i)))
++         continue;
++
++      uint8_t group = BITFIELD_BIT(i);
++      for (unsigned j = i + 1; j < fb->rt_count; j++) {
++         if (fb_store_rts_alias(&store->rts[i], &store->rts[j]))
++            group |= BITFIELD_BIT(j);
++      }
++      visited |= group;
++
++      if (util_bitcount(group) != 2 || util_bitcount(group & written) != 1 ||
++          (group & render->rt_unsafe_mask))
++         continue;
++      if (!vega_rt_eligible(render, i) ||
++          !vega_rt_eligible(render, util_last_bit(group) - 1))
++         continue;
++      disable_mask |= group & ~written;
++   }
++
++   if (to_panvk_physical_device(cmdbuf->vk.base.device->physical)->vega_trace)
++      mesa_logi("VegaVK MRT alias=%x written=%x skip=%x disabled=%x",
++                render->rt_alias_mask, written, render->rt_unsafe_mask, disable_mask);
++   if (!disable_mask)
++      return;
++
++   uint32_t tile_offsets[PAN_MAX_RTS] = {0};
++   uint32_t off = 0;
++   for (unsigned r = 0; r < fb->rt_count; r++) {
++      tile_offsets[r] = off;
++      if (fb->rt_formats[r] != PIPE_FORMAT_NONE) {
++         const struct pan_blendable_format *bf =
++            GENX(pan_blendable_format_from_pipe_format)(fb->rt_formats[r]);
++         off += pan_format_tib_size(fb->rt_formats[r], bf->internal) *
++                fb->tile_size_px * fb->sample_count;
++      }
++   }
++
++   const uint32_t enabled_layer_count = calc_enabled_layer_count(cmdbuf);
++   const uint32_t fbd_sz = calc_fbd_size(cmdbuf);
++   const bool has_zs_crc_ext = render_needs_zs_crc_ext(cmdbuf);
++#if PAN_ARCH >= 14
++   const unsigned fb_sz = ALIGN_POT(sizeof(struct panvk_fb_layer_state), 64);
++   const unsigned fbds_alignment = alignof(struct panvk_fb_layer_state);
++#else
++   const unsigned fb_sz = pan_size(FRAMEBUFFER);
++   const unsigned fbds_alignment = pan_alignment(FRAMEBUFFER);
++#endif
++   const unsigned rts_off =
++      fb_sz + (has_zs_crc_ext ? pan_size(ZS_CRC_EXTENSION) : 0);
++   const uint32_t fbds_stride =
++      ALIGN_POT(enabled_layer_count * fbd_sz, fbds_alignment);
++
++   for (unsigned b_idx = 0; b_idx < 1 + PANVK_IR_PASS_COUNT; b_idx++) {
++      uint8_t *base = (uint8_t *)render->fbds.cpu + fbds_stride * b_idx;
++
++      for (uint32_t layer = 0; layer < enabled_layer_count; layer++) {
++         struct mali_rgb_render_target_packed *rts =
++            (struct mali_rgb_render_target_packed *)(base + fbd_sz * layer +
++                                                     rts_off);
++         u_foreach_bit(r, disable_mask) {
++            if (fb->rt_formats[r] == PIPE_FORMAT_NONE ||
++                pan_format_is_yuv(fb->rt_formats[r]))
++               continue;
++
++            struct mali_rgb_render_target_packed new_rt;
++            pan_pack(&new_rt, RGB_RENDER_TARGET, cfg) {
++               cfg.internal_buffer_offset = tile_offsets[r];
++               cfg.dithering_enable = true;
++               cfg.clean_tile_write_enable = false;
++            }
++            struct mali_render_target_packed def_desc;
++            GENX(pan_emit_default_color_attachment)(fb->rt_formats[r], &def_desc);
++            pan_merge(&new_rt, &def_desc, RGB_RENDER_TARGET);
++            rts[r] = new_rt;
++         }
++      }
++   }
++}
++
+ static VkResult
+ get_fb_descs(struct panvk_cmd_buffer *cmdbuf)
+ {
+@@ -1724,14 +1880,27 @@ get_fb_descs(struct panvk_cmd_buffer *cmdbuf)
+ #else
+    const unsigned fbds_alignment = pan_alignment(FRAMEBUFFER);
+ #endif
++   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
++   struct panvk_rendering_state *render = &cmdbuf->state.gfx.render;
++
++   render->rt_alias_mask = 0;
++   if (render->fb.layout.rt_count > 1 && render->fb.layout.sample_count == 1 &&
++       render->layer_count == 1 && !render->view_mask &&
++       !(render->flags & (VK_RENDERING_RESUMING_BIT | VK_RENDERING_SUSPENDING_BIT |
++                          VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT)) &&
++       !inherits_render_ctx(cmdbuf) &&
++       to_panvk_physical_device(cmdbuf->vk.base.device->physical)->vega_rt_fix)
++      render->rt_alias_mask =
++         fb_find_aliased_store_rts(&render->fb.layout, &render->fb.store);
++
++   const uint32_t fbds_stride = ALIGN_POT(fbds_sz, fbds_alignment);
++   const uint32_t total_fbds_sz =
++      render->rt_alias_mask ? fbds_stride * (1 + PANVK_IR_PASS_COUNT) : fbds_sz;
+    cmdbuf->state.gfx.render.fbds =
+-      panvk_cmd_alloc_dev_mem(cmdbuf, desc, fbds_sz, fbds_alignment);
++      panvk_cmd_alloc_dev_mem(cmdbuf, desc, total_fbds_sz, fbds_alignment);
+    if (!cmdbuf->state.gfx.render.fbds.gpu)
+       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+ 
+-   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+-   struct panvk_rendering_state *render = &cmdbuf->state.gfx.render;
+-
+    /* At this point, we should know sample count and the tile size should have
+     * been calculated */
+    assert(render->fb.layout.sample_count > 0);
+@@ -1850,7 +2019,9 @@ get_fb_descs(struct panvk_cmd_buffer *cmdbuf)
+ 
+    for (uint32_t ir_pass = 0; ir_pass < PANVK_IR_PASS_COUNT; ir_pass++) {
+       struct pan_ptr ir_fbds =
+-         panvk_cmd_alloc_dev_mem(cmdbuf, desc, fbds_sz, fbds_alignment);
++         render->rt_alias_mask
++            ? pan_ptr_offset(fbds, fbds_stride * (1 + ir_pass))
++            : panvk_cmd_alloc_dev_mem(cmdbuf, desc, fbds_sz, fbds_alignment);
+ 
+       if (!ir_fbds.gpu)
+          return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+@@ -1994,6 +2165,7 @@ get_fb_descs(struct panvk_cmd_buffer *cmdbuf)
+                 * application wants yet, leave space to patch it later. */
+                if (unset_provoking_vertex) {
+                   /* Provoking_vertex flag is bit 14 of word 11 */
++                  cs_flush_loads(b);
+                   struct cs_index word = cs_scratch_reg32(b, 11);
+                   cs_maybe(
+                      b,
+@@ -2729,6 +2901,18 @@ prepare_dcd(struct panvk_cmd_buffer *cmdbuf,
+ {
+    struct cs_builder *b =
+       panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_VERTEX_TILER);
++   /* Track on every draw, even when all DCD words are cached. */
++   struct panvk_rendering_state *r = &cmdbuf->state.gfx.render;
++   if (PAN_ARCH == 12 && fs && r->fb.layout.rt_count > 1) {
++      const struct vk_dynamic_graphics_state *ds = &cmdbuf->vk.dynamic_graphics_state;
++      const uint8_t mask = color_attachment_written_mask(fs, &ds->cal, &ds->cb);
++      r->rt_written_mask |= mask;
++      r->rt_unsafe_mask |= color_attachment_read_mask(fs, &ds->ial, r->bound_attachments);
++      u_foreach_bit(i, mask) {
++         if (ds->cb.attachments[i].write_mask != 0xf || ds->cb.logic_op_enable)
++            r->rt_unsafe_mask |= BITFIELD_BIT(i);
++      }
++   }
+    bool dcd2_dirty = fs_user_dirty(cmdbuf) ||
+                      dyn_gfx_state_dirty(cmdbuf, INPUT_ATTACHMENT_MAP) ||
+                      dyn_gfx_state_dirty(cmdbuf, COLOR_ATTACHMENT_MAP) ||
+@@ -4959,8 +5143,11 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
+    update_prims_generated_query(cmdbuf, &draw);
+ 
+    if (draw.indirect.buffer_dev_addr)
++   {
+       launch_indirect_draw(cmdbuf, &draw);
+-   else
++      gfx_state_set_dirty(cmdbuf, BASE_INSTANCE);
++      gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
++   } else
+       launch_draw(cmdbuf, &draw);
+ }
+ 
+@@ -4969,6 +5156,7 @@ panvk_per_arch(cmd_prepare_exec_cmd_for_draws)(
+    struct panvk_cmd_buffer *primary,
+    struct panvk_cmd_buffer *secondary)
+ {
++   primary->state.gfx.render.rt_unsafe_mask = UINT8_MAX;
+    if (!(secondary->flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT))
+       return VK_SUCCESS;
+ 
+@@ -5340,6 +5528,11 @@ panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
+ 
+    /* If we're not resuming, the FBD should be NULL. */
+    assert(!state->render.fbds.gpu || resuming);
++   if (!resuming) {
++      state->render.rt_unsafe_mask = 0;
++      state->render.rt_written_mask = 0;
++      state->render.rt_alias_mask = 0;
++   }
+ 
+    panvk_per_arch(panvk_instr_begin_work)(PANVK_SUBQUEUE_VERTEX_TILER, cmdbuf,
+                                           PANVK_INSTR_WORK_TYPE_RENDER);
+@@ -6262,6 +6455,7 @@ flush_render_ctx(struct panvk_cmd_buffer *cmdbuf)
+    }
+ 
+    if (cmdbuf->state.gfx.render.fbds.gpu || inherits_render_ctx(cmdbuf)) {
++      patch_aliased_rt_stores(cmdbuf);
+       flush_tiling(cmdbuf);
+       issue_fragment_jobs(cmdbuf);
+ 
+@@ -6270,6 +6464,8 @@ flush_render_ctx(struct panvk_cmd_buffer *cmdbuf)
+ 
+    memset(&cmdbuf->state.gfx.render.fbds, 0,
+           sizeof(cmdbuf->state.gfx.render.fbds));
++   cmdbuf->state.gfx.render.rt_written_mask = 0;
++   cmdbuf->state.gfx.render.rt_alias_mask = 0;
+    memset(&cmdbuf->state.gfx.render.oq, 0, sizeof(cmdbuf->state.gfx.render.oq));
+    cmdbuf->state.gfx.render.tiler = 0;
+ 
+@@ -6284,6 +6480,7 @@ split_render_ctx(struct panvk_cmd_buffer *cmdbuf)
+    if (!render->fbds.gpu && !inherits_render_ctx(cmdbuf))
+       return VK_SUCCESS;
+ 
++   render->rt_unsafe_mask = UINT8_MAX;
+    VkResult result = flush_render_ctx(cmdbuf);
+    if (result != VK_SUCCESS)
+       return result;
+@@ -6345,8 +6542,11 @@ panvk_per_arch(CmdEndRendering2KHR)(
+             return;
+       }
+ 
++      patch_aliased_rt_stores(cmdbuf);
+       memset(&cmdbuf->state.gfx.render.fbds, 0,
+              sizeof(cmdbuf->state.gfx.render.fbds));
++      cmdbuf->state.gfx.render.rt_written_mask = 0;
++      cmdbuf->state.gfx.render.rt_alias_mask = 0;
+       memset(&cmdbuf->state.gfx.render.oq, 0,
+              sizeof(cmdbuf->state.gfx.render.oq));
+       cmdbuf->state.gfx.render.tiler = 0;
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+index bc75920..422c6cd 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+@@ -559,7 +559,7 @@ init_subqueue(struct panvk_gpu_queue *queue, enum panvk_subqueue_id subqueue)
+    panvk_priv_mem_write(queue->syncobjs,
+                         subqueue * sizeof(struct panvk_cs_sync64),
+                         struct panvk_cs_sync64, syncobj) {
+-      syncobj->seqno = 1;
++      *syncobj = (struct panvk_cs_sync64){.seqno = 1};
+    }
+ 
+    if (subqueue != PANVK_SUBQUEUE_COMPUTE) {
+@@ -671,6 +671,10 @@ init_queue(struct panvk_gpu_queue *queue)
+       return panvk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                           "Failed to allocate subqueue sync objects");
+ 
++   /* The sync pool hands back memory it had before: a stale error word made finish_cs report
++    * a CS fault and lose the queue (mali-panvk PR 24, Mali-G615). */
++   memset(panvk_priv_mem_host_addr(queue->syncobjs), 0, alloc_info.size);
++
+    result = init_render_desc_ringbuf(queue);
+    if (result != VK_SUCCESS)
+       goto err_cleanup_queue;
+diff --git a/src/panfrost/vulkan/panvk_cmd_draw.h b/src/panfrost/vulkan/panvk_cmd_draw.h
+index b613a85..dd041af 100644
+--- a/src/panfrost/vulkan/panvk_cmd_draw.h
++++ b/src/panfrost/vulkan/panvk_cmd_draw.h
+@@ -114,6 +114,12 @@ struct panvk_rendering_state {
+    /* True if the last render pass was suspended. */
+    bool suspended;
+ 
++   /* Mask of color attachments written by draws in the current render pass,
++    * and mask of color attachments whose store subresource aliases another RT. */
++   uint8_t rt_written_mask;
++   uint8_t rt_alias_mask;
++   uint8_t rt_unsafe_mask;
++
+    /* Blocks that can patch to flip the provoking vertex mode if we need to
+     * emit FBDs/TDs before we know which mode the application is using */
+    struct cs_maybe *maybe_set_tds_provoking_vertex;
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index 593a8ba..f5259f0 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -606,10 +606,17 @@ panvk_physical_device_init(struct panvk_physical_device *device,
+    panvk_arch_dispatch(arch, get_physical_device_extensions, device, instance,
+                        &supported_extensions);
+ 
++   device->vega_rt_fix = arch == 12 && pan_kmod_dev_is_kbase(device->kmod.dev) &&
++      debug_get_bool_option("VEGAVK_RT_FIX", true);
++   device->vega_trace = debug_get_bool_option("VEGAVK_TRACE", false);
+    struct vk_features supported_features;
+    panvk_arch_dispatch(arch, get_physical_device_features, instance,
+                        device, &supported_features);
+ 
++   mesa_logi("VegaVK 1.2.6-rc1 base=eb0b689a arch=%u rt_fix=%u sparse=%u lazy=%u bind_skip=%u placed=%u",
++             arch, device->vega_rt_fix, supported_features.sparseBinding,
++             panvk_lazy_inval_enabled(), panvk_bind_skip_enabled(),
++             supported_features.memoryMapPlaced);
+    struct vk_physical_device_dispatch_table dispatch_table;
+    vk_physical_device_dispatch_table_from_entrypoints(
+       &dispatch_table, &panvk_physical_device_entrypoints, true);
+@@ -1210,7 +1217,7 @@ panvk_lazy_inval_enabled(void)
+    static int v = -1;
+    int cached = p_atomic_read_relaxed(&v);
+    if (unlikely(cached < 0)) {
+-      cached = debug_get_bool_option("PANVK_LAZY_INVAL", true) ? 1 : 0;
++      cached = debug_get_bool_option("PANVK_LAZY_INVAL", false) ? 1 : 0;
+       p_atomic_set(&v, cached);
+    }
+    return cached != 0;
+diff --git a/src/panfrost/vulkan/panvk_physical_device.h b/src/panfrost/vulkan/panvk_physical_device.h
+index a787c0b..e8fa9d2 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.h
++++ b/src/panfrost/vulkan/panvk_physical_device.h
+@@ -52,6 +52,7 @@ struct panvk_physical_device {
+       struct pan_kmod_dev *dev;
+    } kmod;
+ 
++   bool vega_rt_fix, vega_trace;
+    const struct pan_model *model;
+ 
+    union {

@@ -1,0 +1,128 @@
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+index a29a479..50f6272 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -3911,6 +3911,7 @@ pan_kmod_kbase_csf_wait(struct pan_kmod_kbase_csf_group *g, uint64_t seq, int64_
+ struct vega_sparse {
+    struct pan_kmod_bo *sink;
+    void *va;
++   void *guard;
+    uint64_t tiles, mapped_tiles;
+    struct kbase_mem_aliasing_info entries[];
+ };
+@@ -3918,44 +3919,70 @@ struct vega_sparse {
+ static int
+ vega_alias(struct pan_kmod_dev *dev, struct vega_sparse *res)
+ {
+-   union kbase_ioctl_mem_alias req = {
+-      .in = {
+-         .flags = BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR |
+-                  BASE_MEM_PROT_CPU_RD | BASE_MEM_COHERENT_LOCAL,
+-         .stride = 16,
+-         .nents = res->mapped_tiles,
+-         .aliasing_info = (uintptr_t)res->entries,
+-      },
+-   };
+-   size_t bytes = res->mapped_tiles * 65536;
+    void *old = res->va;
+-   if (pan_kmod_ioctl(dev->fd, KBASE_IOCTL_MEM_ALIAS, &req)) {
+-      mesa_loge("VegaVK sparse MEM_ALIAS failed (%d)", errno);
+-      return -1;
+-   }
+-   if (req.out.va_pages != res->mapped_tiles * 16 ||
+-       (old && munmap(old, bytes))) {
+-      struct kbase_ioctl_mem_free release = {.gpu_addr = req.out.gpu_va};
+-      pan_kmod_ioctl(dev->fd, KBASE_IOCTL_MEM_FREE, &release);
+-      return -1;
+-   }
+-   res->va = NULL;
+-   /* kbase SAME_VA picks the address. Never force replacement of a mapping
+-    * owned by another thread. Reject a moved VA and stop this queue. */
+-   void *p = mmap(NULL, bytes, PROT_READ, MAP_SHARED, dev->fd,
+-                  (off_t)req.out.gpu_va);
+-   if (p == MAP_FAILED) {
+-      struct kbase_ioctl_mem_free release = {.gpu_addr = req.out.gpu_va};
+-      pan_kmod_ioctl(dev->fd, KBASE_IOCTL_MEM_FREE, &release);
+-      return -1;
+-   }
+-   if (!p || ((uintptr_t)p & 65535) || (old && old != p)) {
+-      munmap(p, bytes);
+-      mesa_loge("VegaVK sparse: kbase did not preserve aligned VA");
+-      return -1;
++   void *spare[4];
++   unsigned count = 0;
++   int result = -1;
++   size_t bytes = res->mapped_tiles * 65536;
++   /* Temporarily hold displaced aliases so kbase can reach the original
++    * hole. Never use MAP_FIXED or overwrite concurrent allocations. */
++   for (;;) {
++      union kbase_ioctl_mem_alias req = {
++         .in = {
++            .flags = BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR |
++                     BASE_MEM_PROT_CPU_RD | BASE_MEM_COHERENT_LOCAL,
++            .stride = 16,
++            .nents = res->mapped_tiles,
++            .aliasing_info = (uintptr_t)res->entries,
++         },
++      };
++      if (pan_kmod_ioctl(dev->fd, KBASE_IOCTL_MEM_ALIAS, &req))
++         break;
++      if (req.out.va_pages != res->mapped_tiles * 16 ||
++          (res->va && munmap(res->va, bytes))) {
++         struct kbase_ioctl_mem_free release = {.gpu_addr = req.out.gpu_va};
++         pan_kmod_ioctl(dev->fd, KBASE_IOCTL_MEM_FREE, &release);
++         break;
++      }
++      res->va = NULL;
++      if (res->guard) {
++         munmap(res->guard, KBASE_SAME_VA_LARGE_ALIGN);
++         res->guard = NULL;
++      }
++      void *p = mmap(NULL, bytes, PROT_READ, MAP_SHARED, dev->fd,
++                     (off_t)req.out.gpu_va);
++      if (p == MAP_FAILED) {
++         struct kbase_ioctl_mem_free release = {.gpu_addr = req.out.gpu_va};
++         pan_kmod_ioctl(dev->fd, KBASE_IOCTL_MEM_FREE, &release);
++         break;
++      }
++      if (p && !((uintptr_t)p & 65535) && (!old || old == p)) {
++         /* Keep the top-down allocator's alignment slack available until
++          * the next bind. This is a hint for anonymous memory only. */
++         uintptr_t below = (uintptr_t)p - KBASE_SAME_VA_LARGE_ALIGN;
++         void *guard = mmap((void *)below, KBASE_SAME_VA_LARGE_ALIGN,
++                            PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++         if (guard != MAP_FAILED && (uintptr_t)guard == below)
++            res->guard = guard;
++         else if (guard != MAP_FAILED)
++            munmap(guard, KBASE_SAME_VA_LARGE_ALIGN);
++         res->va = p;
++         result = 0;
++         break;
++      }
++      if (count == ARRAY_SIZE(spare) || bytes > (32u << 20)) {
++         munmap(p, bytes);
++         break;
++      }
++      spare[count++] = p;
+    }
+-   res->va = p;
+-   return 0;
++   if (result)
++      mesa_loge("VegaVK sparse: failed to map stable aligned VA");
++   else if (count)
++      mesa_logi("VegaVK sparse: recovered VA after %u retries", count);
++   while (count)
++      munmap(spare[--count], bytes);
++   return result;
+ }
+ 
+ void
+@@ -3966,6 +3993,8 @@ pan_kmod_kbase_sparse_destroy(struct pan_kmod_dev *dev, void *handle)
+       return;
+    if (res->va)
+       munmap(res->va, res->mapped_tiles * 65536);
++   if (res->guard)
++      munmap(res->guard, KBASE_SAME_VA_LARGE_ALIGN);
+    if (res->sink)
+       pan_kmod_bo_put(res->sink);
+    free(res);

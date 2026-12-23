@@ -1,0 +1,600 @@
+RUN 1 exp3
+WARNING: panvk is not a conformant Vulkan implementation, testing use only.
+=== vk_probe_g720_v2: exp3.so ===
+Device: PanVK-G720 MC7 | Exts: 192
+Features: minLod=1 eds3_neg1=1 eds2_patch=1 f32_buf_add=1 f32_shr_add=1 f64=1 shaderObj=1 sparseB=1 sparseBuf=1 sparseImg2D=1
+  feat.shaderResourceMinLod_grad   : PASS (minLod=0:[1.0,0.0], minLod=1:[0.0,1.0])
+  feat.eds3_DepthClipNeg1To1     : PASS (z=-0.5 off=0 on=255)
+  feat.eds2_PatchControlPoints    : PASS (rgba=[0,255,0,255])
+  exp.f32_atomic_add              : PASS (global=256.00 exp=256.00, shared=16.00 exp=16.00)
+  exp.f64_math                    : PASS (cancel=0.250000 exp=0.25, sqrt=2000000.062500 exp=2000000.0625)
+  exp.f64_torture                 : PASS (dvec4=22.5 div=5.50 fma=53.0 i64=-999999999877 u64=1000000000456 inf=1 nan=1,0,1)
+  exp.shader_object               : PASS (rgba=[0,255,0,255])
+  exp.many_cmdbufs_4096           : PASS (submit=0 wait=0 bad=0/4096)
+  exp.trig_sincos                 : PASS (max_err=2.53518e-05)
+  exp.fb_local_barrier_overdraw   : PASS (rgba=[255,0,128,255])
+  exp.depth_bounds                : PASS (L=[64,0,0] z=0.20 M=[255,255,255] z=0.90 R=[0,0,64] z=0.10 ND=[0,255,255])
+  exp.inherited_queries           : PASS (samples=4096 prims=1)
+  exp.sparse_buffer_bind         : PASS (bind=0 align=65536 bound=0xcafe1234 mem=0xcafe1234 hole=0xaaaaaaaa)
+  exp.sparse_image2d             : PASS (bind=0 sreq=1 gran=128x128 px0=0xff00ff00 pxMid=0xff00ff00)
+SUMMARY: fails=0
+RUN 2 exp3
+WARNING: panvk is not a conformant Vulkan implementation, testing use only.
+=== vk_probe_g720_v2: exp3.so ===
+Device: PanVK-G720 MC7 | Exts: 192
+Features: minLod=1 eds3_neg1=1 eds2_patch=1 f32_buf_add=1 f32_shr_add=1 f64=1 shaderObj=1 sparseB=1 sparseBuf=1 sparseImg2D=1
+  feat.shaderResourceMinLod_grad   : PASS (minLod=0:[1.0,0.0], minLod=1:[0.0,1.0])
+  feat.eds3_DepthClipNeg1To1     : PASS (z=-0.5 off=0 on=255)
+  feat.eds2_PatchControlPoints    : PASS (rgba=[0,255,0,255])
+  exp.f32_atomic_add              : PASS (global=256.00 exp=256.00, shared=16.00 exp=16.00)
+  exp.f64_math                    : PASS (cancel=0.250000 exp=0.25, sqrt=2000000.062500 exp=2000000.0625)
+  exp.f64_torture                 : PASS (dvec4=22.5 div=5.50 fma=53.0 i64=-999999999877 u64=1000000000456 inf=1 nan=1,0,1)
+  exp.shader_object               : PASS (rgba=[0,255,0,255])
+  exp.many_cmdbufs_4096           : PASS (submit=0 wait=0 bad=0/4096)
+  exp.trig_sincos                 : PASS (max_err=2.53518e-05)
+  exp.fb_local_barrier_overdraw   : PASS (rgba=[255,0,128,255])
+  exp.depth_bounds                : PASS (L=[64,0,0] z=0.20 M=[255,255,255] z=0.90 R=[0,0,64] z=0.10 ND=[0,255,255])
+  exp.inherited_queries           : PASS (samples=4096 prims=1)
+  exp.sparse_buffer_bind         : PASS (bind=0 align=65536 bound=0xcafe1234 mem=0xcafe1234 hole=0xaaaaaaaa)
+  exp.sparse_image2d             : PASS (bind=0 sreq=1 gran=128x128 px0=0xff00ff00 pxMid=0xff00ff00)
+SUMMARY: fails=0
+RUN 3 exp3
+WARNING: panvk is not a conformant Vulkan implementation, testing use only.
+=== vk_probe_g720_v2: exp3.so ===
+Device: PanVK-G720 MC7 | Exts: 192
+Features: minLod=1 eds3_neg1=1 eds2_patch=1 f32_buf_add=1 f32_shr_add=1 f64=1 shaderObj=1 sparseB=1 sparseBuf=1 sparseImg2D=1
+  feat.shaderResourceMinLod_grad   : PASS (minLod=0:[1.0,0.0], minLod=1:[0.0,1.0])
+  feat.eds3_DepthClipNeg1To1     : PASS (z=-0.5 off=0 on=255)
+  feat.eds2_PatchControlPoints    : PASS (rgba=[0,255,0,255])
+  exp.f32_atomic_add              : PASS (global=256.00 exp=256.00, shared=16.00 exp=16.00)
+  exp.f64_math                    : PASS (cancel=0.250000 exp=0.25, sqrt=2000000.062500 exp=2000000.0625)
+  exp.f64_torture                 : PASS (dvec4=22.5 div=5.50 fma=53.0 i64=-999999999877 u64=1000000000456 inf=1 nan=1,0,1)
+  exp.shader_object               : PASS (rgba=[0,255,0,255])
+  exp.many_cmdbufs_4096           : PASS (submit=0 wait=0 bad=0/4096)
+  exp.trig_sincos                 : PASS (max_err=2.53518e-05)
+  exp.fb_local_barrier_overdraw   : PASS (rgba=[255,0,128,255])
+  exp.depth_bounds                : PASS (L=[64,0,0] z=0.20 M=[255,255,255] z=0.90 R=[0,0,64] z=0.10 ND=[0,255,255])
+  exp.inherited_queries           : PASS (samples=4096 prims=1)
+  exp.sparse_buffer_bind         : PASS (bind=0 align=65536 bound=0xcafe1234 mem=0xcafe1234 hole=0xaaaaaaaa)
+  exp.sparse_image2d             : PASS (bind=0 sreq=1 gran=128x128 px0=0xff00ff00 pxMid=0xff00ff00)
+SUMMARY: fails=0
+RUN 4 exp3
+WARNING: panvk is not a conformant Vulkan implementation, testing use only.
+=== vk_probe_g720_v2: exp3.so ===
+Device: PanVK-G720 MC7 | Exts: 192
+Features: minLod=1 eds3_neg1=1 eds2_patch=1 f32_buf_add=1 f32_shr_add=1 f64=1 shaderObj=1 sparseB=1 sparseBuf=1 sparseImg2D=1
+  feat.shaderResourceMinLod_grad   : PASS (minLod=0:[1.0,0.0], minLod=1:[0.0,1.0])
+  feat.eds3_DepthClipNeg1To1     : PASS (z=-0.5 off=0 on=255)
+  feat.eds2_PatchControlPoints    : PASS (rgba=[0,255,0,255])
+  exp.f32_atomic_add              : PASS (global=256.00 exp=256.00, shared=16.00 exp=16.00)
+  exp.f64_math                    : PASS (cancel=0.250000 exp=0.25, sqrt=2000000.062500 exp=2000000.0625)
+  exp.f64_torture                 : PASS (dvec4=22.5 div=5.50 fma=53.0 i64=-999999999877 u64=1000000000456 inf=1 nan=1,0,1)
+  exp.shader_object               : PASS (rgba=[0,255,0,255])
+  exp.many_cmdbufs_4096           : PASS (submit=0 wait=0 bad=0/4096)
+  exp.trig_sincos                 : PASS (max_err=2.53518e-05)
+  exp.fb_local_barrier_overdraw   : PASS (rgba=[255,0,128,255])
+  exp.depth_bounds                : PASS (L=[64,0,0] z=0.20 M=[255,255,255] z=0.90 R=[0,0,64] z=0.10 ND=[0,255,255])
+  exp.inherited_queries           : PASS (samples=4096 prims=1)
+  exp.sparse_buffer_bind         : PASS (bind=0 align=65536 bound=0xcafe1234 mem=0xcafe1234 hole=0xaaaaaaaa)
+  exp.sparse_image2d             : PASS (bind=0 sreq=1 gran=128x128 px0=0xff00ff00 pxMid=0xff00ff00)
+SUMMARY: fails=0
+RUN 5 exp3
+WARNING: panvk is not a conformant Vulkan implementation, testing use only.
+=== vk_probe_g720_v2: exp3.so ===
+Device: PanVK-G720 MC7 | Exts: 192
+Features: minLod=1 eds3_neg1=1 eds2_patch=1 f32_buf_add=1 f32_shr_add=1 f64=1 shaderObj=1 sparseB=1 sparseBuf=1 sparseImg2D=1
+  feat.shaderResourceMinLod_grad   : PASS (minLod=0:[1.0,0.0], minLod=1:[0.0,1.0])
+  feat.eds3_DepthClipNeg1To1     : PASS (z=-0.5 off=0 on=255)
+  feat.eds2_PatchControlPoints    : PASS (rgba=[0,255,0,255])
+  exp.f32_atomic_add              : PASS (global=256.00 exp=256.00, shared=16.00 exp=16.00)
+  exp.f64_math                    : PASS (cancel=0.250000 exp=0.25, sqrt=2000000.062500 exp=2000000.0625)
+  exp.f64_torture                 : PASS (dvec4=22.5 div=5.50 fma=53.0 i64=-999999999877 u64=1000000000456 inf=1 nan=1,0,1)
+  exp.shader_object               : PASS (rgba=[0,255,0,255])
+  exp.many_cmdbufs_4096           : PASS (submit=0 wait=0 bad=0/4096)
+  exp.trig_sincos                 : PASS (max_err=2.53518e-05)
+  exp.fb_local_barrier_overdraw   : PASS (rgba=[255,0,128,255])
+  exp.depth_bounds                : PASS (L=[64,0,0] z=0.20 M=[255,255,255] z=0.90 R=[0,0,64] z=0.10 ND=[0,255,255])
+  exp.inherited_queries           : PASS (samples=4096 prims=1)
+  exp.sparse_buffer_bind         : PASS (bind=0 align=65536 bound=0xcafe1234 mem=0xcafe1234 hole=0xaaaaaaaa)
+  exp.sparse_image2d             : PASS (bind=0 sreq=1 gran=128x128 px0=0xff00ff00 pxMid=0xff00ff00)
+SUMMARY: fails=0
+RUN 6 exp3
+WARNING: panvk is not a conformant Vulkan implementation, testing use only.
+=== vk_probe_g720_v2: exp3.so ===
+Device: PanVK-G720 MC7 | Exts: 192
+Features: minLod=1 eds3_neg1=1 eds2_patch=1 f32_buf_add=1 f32_shr_add=1 f64=1 shaderObj=1 sparseB=1 sparseBuf=1 sparseImg2D=1
+  feat.shaderResourceMinLod_grad   : PASS (minLod=0:[1.0,0.0], minLod=1:[0.0,1.0])
+  feat.eds3_DepthClipNeg1To1     : PASS (z=-0.5 off=0 on=255)
+  feat.eds2_PatchControlPoints    : PASS (rgba=[0,255,0,255])
+  exp.f32_atomic_add              : PASS (global=256.00 exp=256.00, shared=16.00 exp=16.00)
+  exp.f64_math                    : PASS (cancel=0.250000 exp=0.25, sqrt=2000000.062500 exp=2000000.0625)
+  exp.f64_torture                 : PASS (dvec4=22.5 div=5.50 fma=53.0 i64=-999999999877 u64=1000000000456 inf=1 nan=1,0,1)
+  exp.shader_object               : PASS (rgba=[0,255,0,255])
+  exp.many_cmdbufs_4096           : PASS (submit=0 wait=0 bad=0/4096)
+  exp.trig_sincos                 : PASS (max_err=2.53518e-05)
+  exp.fb_local_barrier_overdraw   : PASS (rgba=[255,0,128,255])
+  exp.depth_bounds                : PASS (L=[64,0,0] z=0.20 M=[255,255,255] z=0.90 R=[0,0,64] z=0.10 ND=[0,255,255])
+  exp.inherited_queries           : PASS (samples=4096 prims=1)
+  exp.sparse_buffer_bind         : PASS (bind=0 align=65536 bound=0xcafe1234 mem=0xcafe1234 hole=0xaaaaaaaa)
+  exp.sparse_image2d             : PASS (bind=0 sreq=1 gran=128x128 px0=0xff00ff00 pxMid=0xff00ff00)
+SUMMARY: fails=0
+RUN 7 exp3
+WARNING: panvk is not a conformant Vulkan implementation, testing use only.
+=== vk_probe_g720_v2: exp3.so ===
+Device: PanVK-G720 MC7 | Exts: 192
+Features: minLod=1 eds3_neg1=1 eds2_patch=1 f32_buf_add=1 f32_shr_add=1 f64=1 shaderObj=1 sparseB=1 sparseBuf=1 sparseImg2D=1
+  feat.shaderResourceMinLod_grad   : PASS (minLod=0:[1.0,0.0], minLod=1:[0.0,1.0])
+  feat.eds3_DepthClipNeg1To1     : PASS (z=-0.5 off=0 on=255)
+  feat.eds2_PatchControlPoints    : PASS (rgba=[0,255,0,255])
+  exp.f32_atomic_add              : PASS (global=256.00 exp=256.00, shared=16.00 exp=16.00)
+  exp.f64_math                    : PASS (cancel=0.250000 exp=0.25, sqrt=2000000.062500 exp=2000000.0625)
+  exp.f64_torture                 : PASS (dvec4=22.5 div=5.50 fma=53.0 i64=-999999999877 u64=1000000000456 inf=1 nan=1,0,1)
+  exp.shader_object               : PASS (rgba=[0,255,0,255])
+  exp.many_cmdbufs_4096           : PASS (submit=0 wait=0 bad=0/4096)
+  exp.trig_sincos                 : PASS (max_err=2.53518e-05)
+  exp.fb_local_barrier_overdraw   : PASS (rgba=[255,0,128,255])
+  exp.depth_bounds                : PASS (L=[64,0,0] z=0.20 M=[255,255,255] z=0.90 R=[0,0,64] z=0.10 ND=[0,255,255])
+  exp.inherited_queries           : PASS (samples=4096 prims=1)
+  exp.sparse_buffer_bind         : PASS (bind=0 align=65536 bound=0xcafe1234 mem=0xcafe1234 hole=0xaaaaaaaa)
+  exp.sparse_image2d             : PASS (bind=0 sreq=1 gran=128x128 px0=0xff00ff00 pxMid=0xff00ff00)
+SUMMARY: fails=0
+RUN 8 exp3
+WARNING: panvk is not a conformant Vulkan implementation, testing use only.
+=== vk_probe_g720_v2: exp3.so ===
+Device: PanVK-G720 MC7 | Exts: 192
+Features: minLod=1 eds3_neg1=1 eds2_patch=1 f32_buf_add=1 f32_shr_add=1 f64=1 shaderObj=1 sparseB=1 sparseBuf=1 sparseImg2D=1
+  feat.shaderResourceMinLod_grad   : PASS (minLod=0:[1.0,0.0], minLod=1:[0.0,1.0])
+  feat.eds3_DepthClipNeg1To1     : PASS (z=-0.5 off=0 on=255)
+  feat.eds2_PatchControlPoints    : PASS (rgba=[0,255,0,255])
+  exp.f32_atomic_add              : PASS (global=256.00 exp=256.00, shared=16.00 exp=16.00)
+  exp.f64_math                    : PASS (cancel=0.250000 exp=0.25, sqrt=2000000.062500 exp=2000000.0625)
+  exp.f64_torture                 : PASS (dvec4=22.5 div=5.50 fma=53.0 i64=-999999999877 u64=1000000000456 inf=1 nan=1,0,1)
+  exp.shader_object               : PASS (rgba=[0,255,0,255])
+  exp.many_cmdbufs_4096           : PASS (submit=0 wait=0 bad=0/4096)
+  exp.trig_sincos                 : PASS (max_err=2.53518e-05)
+  exp.fb_local_barrier_overdraw   : PASS (rgba=[255,0,128,255])
+  exp.depth_bounds                : PASS (L=[64,0,0] z=0.20 M=[255,255,255] z=0.90 R=[0,0,64] z=0.10 ND=[0,255,255])
+  exp.inherited_queries           : PASS (samples=4096 prims=1)
+  exp.sparse_buffer_bind         : PASS (bind=0 align=65536 bound=0xcafe1234 mem=0xcafe1234 hole=0xaaaaaaaa)
+  exp.sparse_image2d             : PASS (bind=0 sreq=1 gran=128x128 px0=0xff00ff00 pxMid=0xff00ff00)
+SUMMARY: fails=0
+RUN 9 exp3
+WARNING: panvk is not a conformant Vulkan implementation, testing use only.
+=== vk_probe_g720_v2: exp3.so ===
+Device: PanVK-G720 MC7 | Exts: 192
+Features: minLod=1 eds3_neg1=1 eds2_patch=1 f32_buf_add=1 f32_shr_add=1 f64=1 shaderObj=1 sparseB=1 sparseBuf=1 sparseImg2D=1
+  feat.shaderResourceMinLod_grad   : PASS (minLod=0:[1.0,0.0], minLod=1:[0.0,1.0])
+  feat.eds3_DepthClipNeg1To1     : PASS (z=-0.5 off=0 on=255)
+  feat.eds2_PatchControlPoints    : PASS (rgba=[0,255,0,255])
+  exp.f32_atomic_add              : PASS (global=256.00 exp=256.00, shared=16.00 exp=16.00)
+  exp.f64_math                    : PASS (cancel=0.250000 exp=0.25, sqrt=2000000.062500 exp=2000000.0625)
+  exp.f64_torture                 : PASS (dvec4=22.5 div=5.50 fma=53.0 i64=-999999999877 u64=1000000000456 inf=1 nan=1,0,1)
+  exp.shader_object               : PASS (rgba=[0,255,0,255])
+  exp.many_cmdbufs_4096           : PASS (submit=0 wait=0 bad=0/4096)
+  exp.trig_sincos                 : PASS (max_err=2.53518e-05)
+  exp.fb_local_barrier_overdraw   : PASS (rgba=[255,0,128,255])
+  exp.depth_bounds                : PASS (L=[64,0,0] z=0.20 M=[255,255,255] z=0.90 R=[0,0,64] z=0.10 ND=[0,255,255])
+  exp.inherited_queries           : PASS (samples=4096 prims=1)
+  exp.sparse_buffer_bind         : PASS (bind=0 align=65536 bound=0xcafe1234 mem=0xcafe1234 hole=0xaaaaaaaa)
+  exp.sparse_image2d             : PASS (bind=0 sreq=1 gran=128x128 px0=0xff00ff00 pxMid=0xff00ff00)
+SUMMARY: fails=0
+RUN 10 exp3
+WARNING: panvk is not a conformant Vulkan implementation, testing use only.
+=== vk_probe_g720_v2: exp3.so ===
+Device: PanVK-G720 MC7 | Exts: 192
+Features: minLod=1 eds3_neg1=1 eds2_patch=1 f32_buf_add=1 f32_shr_add=1 f64=1 shaderObj=1 sparseB=1 sparseBuf=1 sparseImg2D=1
+  feat.shaderResourceMinLod_grad   : PASS (minLod=0:[1.0,0.0], minLod=1:[0.0,1.0])
+  feat.eds3_DepthClipNeg1To1     : PASS (z=-0.5 off=0 on=255)
+  feat.eds2_PatchControlPoints    : PASS (rgba=[0,255,0,255])
+  exp.f32_atomic_add              : PASS (global=256.00 exp=256.00, shared=16.00 exp=16.00)
+  exp.f64_math                    : PASS (cancel=0.250000 exp=0.25, sqrt=2000000.062500 exp=2000000.0625)
+  exp.f64_torture                 : PASS (dvec4=22.5 div=5.50 fma=53.0 i64=-999999999877 u64=1000000000456 inf=1 nan=1,0,1)
+  exp.shader_object               : PASS (rgba=[0,255,0,255])
+  exp.many_cmdbufs_4096           : PASS (submit=0 wait=0 bad=0/4096)
+  exp.trig_sincos                 : PASS (max_err=2.53518e-05)
+  exp.fb_local_barrier_overdraw   : PASS (rgba=[255,0,128,255])
+  exp.depth_bounds                : PASS (L=[64,0,0] z=0.20 M=[255,255,255] z=0.90 R=[0,0,64] z=0.10 ND=[0,255,255])
+  exp.inherited_queries           : PASS (samples=4096 prims=1)
+  exp.sparse_buffer_bind         : PASS (bind=0 align=65536 bound=0xcafe1234 mem=0xcafe1234 hole=0xaaaaaaaa)
+  exp.sparse_image2d             : PASS (bind=0 sreq=1 gran=128x128 px0=0xff00ff00 pxMid=0xff00ff00)
+SUMMARY: fails=0
+RUN 11 exp3
+WARNING: panvk is not a conformant Vulkan implementation, testing use only.
+=== vk_probe_g720_v2: exp3.so ===
+Device: PanVK-G720 MC7 | Exts: 192
+Features: minLod=1 eds3_neg1=1 eds2_patch=1 f32_buf_add=1 f32_shr_add=1 f64=1 shaderObj=1 sparseB=1 sparseBuf=1 sparseImg2D=1
+  feat.shaderResourceMinLod_grad   : PASS (minLod=0:[1.0,0.0], minLod=1:[0.0,1.0])
+  feat.eds3_DepthClipNeg1To1     : PASS (z=-0.5 off=0 on=255)
+  feat.eds2_PatchControlPoints    : PASS (rgba=[0,255,0,255])
+  exp.f32_atomic_add              : PASS (global=256.00 exp=256.00, shared=16.00 exp=16.00)
+  exp.f64_math                    : PASS (cancel=0.250000 exp=0.25, sqrt=2000000.062500 exp=2000000.0625)
+  exp.f64_torture                 : PASS (dvec4=22.5 div=5.50 fma=53.0 i64=-999999999877 u64=1000000000456 inf=1 nan=1,0,1)
+  exp.shader_object               : PASS (rgba=[0,255,0,255])
+  exp.many_cmdbufs_4096           : PASS (submit=0 wait=0 bad=0/4096)
+  exp.trig_sincos                 : PASS (max_err=2.53518e-05)
+  exp.fb_local_barrier_overdraw   : PASS (rgba=[255,0,128,255])
+  exp.depth_bounds                : PASS (L=[64,0,0] z=0.20 M=[255,255,255] z=0.90 R=[0,0,64] z=0.10 ND=[0,255,255])
+  exp.inherited_queries           : PASS (samples=4096 prims=1)
+  exp.sparse_buffer_bind         : PASS (bind=0 align=65536 bound=0xcafe1234 mem=0xcafe1234 hole=0xaaaaaaaa)
+  exp.sparse_image2d             : PASS (bind=0 sreq=1 gran=128x128 px0=0xff00ff00 pxMid=0xff00ff00)
+SUMMARY: fails=0
+RUN 12 exp3
+WARNING: panvk is not a conformant Vulkan implementation, testing use only.
+=== vk_probe_g720_v2: exp3.so ===
+Device: PanVK-G720 MC7 | Exts: 192
+Features: minLod=1 eds3_neg1=1 eds2_patch=1 f32_buf_add=1 f32_shr_add=1 f64=1 shaderObj=1 sparseB=1 sparseBuf=1 sparseImg2D=1
+  feat.shaderResourceMinLod_grad   : PASS (minLod=0:[1.0,0.0], minLod=1:[0.0,1.0])
+  feat.eds3_DepthClipNeg1To1     : PASS (z=-0.5 off=0 on=255)
+  feat.eds2_PatchControlPoints    : PASS (rgba=[0,255,0,255])
+  exp.f32_atomic_add              : PASS (global=256.00 exp=256.00, shared=16.00 exp=16.00)
+  exp.f64_math                    : PASS (cancel=0.250000 exp=0.25, sqrt=2000000.062500 exp=2000000.0625)
+  exp.f64_torture                 : PASS (dvec4=22.5 div=5.50 fma=53.0 i64=-999999999877 u64=1000000000456 inf=1 nan=1,0,1)
+  exp.shader_object               : PASS (rgba=[0,255,0,255])
+  exp.many_cmdbufs_4096           : PASS (submit=0 wait=0 bad=0/4096)
+  exp.trig_sincos                 : PASS (max_err=2.53518e-05)
+  exp.fb_local_barrier_overdraw   : PASS (rgba=[255,0,128,255])
+  exp.depth_bounds                : PASS (L=[64,0,0] z=0.20 M=[255,255,255] z=0.90 R=[0,0,64] z=0.10 ND=[0,255,255])
+  exp.inherited_queries           : PASS (samples=4096 prims=1)
+  exp.sparse_buffer_bind         : PASS (bind=0 align=65536 bound=0xcafe1234 mem=0xcafe1234 hole=0xaaaaaaaa)
+  exp.sparse_image2d             : PASS (bind=0 sreq=1 gran=128x128 px0=0xff00ff00 pxMid=0xff00ff00)
+SUMMARY: fails=0
+RUN 13 exp3
+WARNING: panvk is not a conformant Vulkan implementation, testing use only.
+=== vk_probe_g720_v2: exp3.so ===
+Device: PanVK-G720 MC7 | Exts: 192
+Features: minLod=1 eds3_neg1=1 eds2_patch=1 f32_buf_add=1 f32_shr_add=1 f64=1 shaderObj=1 sparseB=1 sparseBuf=1 sparseImg2D=1
+  feat.shaderResourceMinLod_grad   : PASS (minLod=0:[1.0,0.0], minLod=1:[0.0,1.0])
+  feat.eds3_DepthClipNeg1To1     : PASS (z=-0.5 off=0 on=255)
+  feat.eds2_PatchControlPoints    : PASS (rgba=[0,255,0,255])
+  exp.f32_atomic_add              : PASS (global=256.00 exp=256.00, shared=16.00 exp=16.00)
+  exp.f64_math                    : PASS (cancel=0.250000 exp=0.25, sqrt=2000000.062500 exp=2000000.0625)
+  exp.f64_torture                 : PASS (dvec4=22.5 div=5.50 fma=53.0 i64=-999999999877 u64=1000000000456 inf=1 nan=1,0,1)
+  exp.shader_object               : PASS (rgba=[0,255,0,255])
+  exp.many_cmdbufs_4096           : PASS (submit=0 wait=0 bad=0/4096)
+  exp.trig_sincos                 : PASS (max_err=2.53518e-05)
+  exp.fb_local_barrier_overdraw   : PASS (rgba=[255,0,128,255])
+  exp.depth_bounds                : PASS (L=[64,0,0] z=0.20 M=[255,255,255] z=0.90 R=[0,0,64] z=0.10 ND=[0,255,255])
+  exp.inherited_queries           : PASS (samples=4096 prims=1)
+  exp.sparse_buffer_bind         : PASS (bind=0 align=65536 bound=0xcafe1234 mem=0xcafe1234 hole=0xaaaaaaaa)
+  exp.sparse_image2d             : PASS (bind=0 sreq=1 gran=128x128 px0=0xff00ff00 pxMid=0xff00ff00)
+SUMMARY: fails=0
+RUN 14 exp3
+WARNING: panvk is not a conformant Vulkan implementation, testing use only.
+=== vk_probe_g720_v2: exp3.so ===
+Device: PanVK-G720 MC7 | Exts: 192
+Features: minLod=1 eds3_neg1=1 eds2_patch=1 f32_buf_add=1 f32_shr_add=1 f64=1 shaderObj=1 sparseB=1 sparseBuf=1 sparseImg2D=1
+  feat.shaderResourceMinLod_grad   : PASS (minLod=0:[1.0,0.0], minLod=1:[0.0,1.0])
+  feat.eds3_DepthClipNeg1To1     : PASS (z=-0.5 off=0 on=255)
+  feat.eds2_PatchControlPoints    : PASS (rgba=[0,255,0,255])
+  exp.f32_atomic_add              : PASS (global=256.00 exp=256.00, shared=16.00 exp=16.00)
+  exp.f64_math                    : PASS (cancel=0.250000 exp=0.25, sqrt=2000000.062500 exp=2000000.0625)
+  exp.f64_torture                 : PASS (dvec4=22.5 div=5.50 fma=53.0 i64=-999999999877 u64=1000000000456 inf=1 nan=1,0,1)
+  exp.shader_object               : PASS (rgba=[0,255,0,255])
+  exp.many_cmdbufs_4096           : PASS (submit=0 wait=0 bad=0/4096)
+  exp.trig_sincos                 : PASS (max_err=2.53518e-05)
+  exp.fb_local_barrier_overdraw   : PASS (rgba=[255,0,128,255])
+  exp.depth_bounds                : PASS (L=[64,0,0] z=0.20 M=[255,255,255] z=0.90 R=[0,0,64] z=0.10 ND=[0,255,255])
+  exp.inherited_queries           : PASS (samples=4096 prims=1)
+  exp.sparse_buffer_bind         : PASS (bind=0 align=65536 bound=0xcafe1234 mem=0xcafe1234 hole=0xaaaaaaaa)
+  exp.sparse_image2d             : PASS (bind=0 sreq=1 gran=128x128 px0=0xff00ff00 pxMid=0xff00ff00)
+SUMMARY: fails=0
+RUN 15 exp3
+WARNING: panvk is not a conformant Vulkan implementation, testing use only.
+=== vk_probe_g720_v2: exp3.so ===
+Device: PanVK-G720 MC7 | Exts: 192
+Features: minLod=1 eds3_neg1=1 eds2_patch=1 f32_buf_add=1 f32_shr_add=1 f64=1 shaderObj=1 sparseB=1 sparseBuf=1 sparseImg2D=1
+  feat.shaderResourceMinLod_grad   : PASS (minLod=0:[1.0,0.0], minLod=1:[0.0,1.0])
+  feat.eds3_DepthClipNeg1To1     : PASS (z=-0.5 off=0 on=255)
+  feat.eds2_PatchControlPoints    : PASS (rgba=[0,255,0,255])
+  exp.f32_atomic_add              : PASS (global=256.00 exp=256.00, shared=16.00 exp=16.00)
+  exp.f64_math                    : PASS (cancel=0.250000 exp=0.25, sqrt=2000000.062500 exp=2000000.0625)
+  exp.f64_torture                 : PASS (dvec4=22.5 div=5.50 fma=53.0 i64=-999999999877 u64=1000000000456 inf=1 nan=1,0,1)
+  exp.shader_object               : PASS (rgba=[0,255,0,255])
+  exp.many_cmdbufs_4096           : PASS (submit=0 wait=0 bad=0/4096)
+  exp.trig_sincos                 : PASS (max_err=2.53518e-05)
+  exp.fb_local_barrier_overdraw   : PASS (rgba=[255,0,128,255])
+  exp.depth_bounds                : PASS (L=[64,0,0] z=0.20 M=[255,255,255] z=0.90 R=[0,0,64] z=0.10 ND=[0,255,255])
+  exp.inherited_queries           : PASS (samples=4096 prims=1)
+  exp.sparse_buffer_bind         : PASS (bind=0 align=65536 bound=0xcafe1234 mem=0xcafe1234 hole=0xaaaaaaaa)
+  exp.sparse_image2d             : PASS (bind=0 sreq=1 gran=128x128 px0=0xff00ff00 pxMid=0xff00ff00)
+SUMMARY: fails=0
+RUN 16 exp3
+WARNING: panvk is not a conformant Vulkan implementation, testing use only.
+=== vk_probe_g720_v2: exp3.so ===
+Device: PanVK-G720 MC7 | Exts: 192
+Features: minLod=1 eds3_neg1=1 eds2_patch=1 f32_buf_add=1 f32_shr_add=1 f64=1 shaderObj=1 sparseB=1 sparseBuf=1 sparseImg2D=1
+  feat.shaderResourceMinLod_grad   : PASS (minLod=0:[1.0,0.0], minLod=1:[0.0,1.0])
+  feat.eds3_DepthClipNeg1To1     : PASS (z=-0.5 off=0 on=255)
+  feat.eds2_PatchControlPoints    : PASS (rgba=[0,255,0,255])
+  exp.f32_atomic_add              : PASS (global=256.00 exp=256.00, shared=16.00 exp=16.00)
+  exp.f64_math                    : PASS (cancel=0.250000 exp=0.25, sqrt=2000000.062500 exp=2000000.0625)
+  exp.f64_torture                 : PASS (dvec4=22.5 div=5.50 fma=53.0 i64=-999999999877 u64=1000000000456 inf=1 nan=1,0,1)
+  exp.shader_object               : PASS (rgba=[0,255,0,255])
+  exp.many_cmdbufs_4096           : PASS (submit=0 wait=0 bad=0/4096)
+  exp.trig_sincos                 : PASS (max_err=2.53518e-05)
+  exp.fb_local_barrier_overdraw   : PASS (rgba=[255,0,128,255])
+  exp.depth_bounds                : PASS (L=[64,0,0] z=0.20 M=[255,255,255] z=0.90 R=[0,0,64] z=0.10 ND=[0,255,255])
+  exp.inherited_queries           : PASS (samples=4096 prims=1)
+  exp.sparse_buffer_bind         : PASS (bind=0 align=65536 bound=0xcafe1234 mem=0xcafe1234 hole=0xaaaaaaaa)
+  exp.sparse_image2d             : PASS (bind=0 sreq=1 gran=128x128 px0=0xff00ff00 pxMid=0xff00ff00)
+SUMMARY: fails=0
+RUN 17 exp3
+WARNING: panvk is not a conformant Vulkan implementation, testing use only.
+=== vk_probe_g720_v2: exp3.so ===
+Device: PanVK-G720 MC7 | Exts: 192
+Features: minLod=1 eds3_neg1=1 eds2_patch=1 f32_buf_add=1 f32_shr_add=1 f64=1 shaderObj=1 sparseB=1 sparseBuf=1 sparseImg2D=1
+  feat.shaderResourceMinLod_grad   : PASS (minLod=0:[1.0,0.0], minLod=1:[0.0,1.0])
+  feat.eds3_DepthClipNeg1To1     : PASS (z=-0.5 off=0 on=255)
+  feat.eds2_PatchControlPoints    : PASS (rgba=[0,255,0,255])
+  exp.f32_atomic_add              : PASS (global=256.00 exp=256.00, shared=16.00 exp=16.00)
+  exp.f64_math                    : PASS (cancel=0.250000 exp=0.25, sqrt=2000000.062500 exp=2000000.0625)
+  exp.f64_torture                 : PASS (dvec4=22.5 div=5.50 fma=53.0 i64=-999999999877 u64=1000000000456 inf=1 nan=1,0,1)
+  exp.shader_object               : PASS (rgba=[0,255,0,255])
+  exp.many_cmdbufs_4096           : PASS (submit=0 wait=0 bad=0/4096)
+  exp.trig_sincos                 : PASS (max_err=2.53518e-05)
+  exp.fb_local_barrier_overdraw   : PASS (rgba=[255,0,128,255])
+  exp.depth_bounds                : PASS (L=[64,0,0] z=0.20 M=[255,255,255] z=0.90 R=[0,0,64] z=0.10 ND=[0,255,255])
+  exp.inherited_queries           : PASS (samples=4096 prims=1)
+  exp.sparse_buffer_bind         : PASS (bind=0 align=65536 bound=0xcafe1234 mem=0xcafe1234 hole=0xaaaaaaaa)
+  exp.sparse_image2d             : PASS (bind=0 sreq=1 gran=128x128 px0=0xff00ff00 pxMid=0xff00ff00)
+SUMMARY: fails=0
+RUN 18 exp3
+WARNING: panvk is not a conformant Vulkan implementation, testing use only.
+=== vk_probe_g720_v2: exp3.so ===
+Device: PanVK-G720 MC7 | Exts: 192
+Features: minLod=1 eds3_neg1=1 eds2_patch=1 f32_buf_add=1 f32_shr_add=1 f64=1 shaderObj=1 sparseB=1 sparseBuf=1 sparseImg2D=1
+  feat.shaderResourceMinLod_grad   : PASS (minLod=0:[1.0,0.0], minLod=1:[0.0,1.0])
+  feat.eds3_DepthClipNeg1To1     : PASS (z=-0.5 off=0 on=255)
+  feat.eds2_PatchControlPoints    : PASS (rgba=[0,255,0,255])
+  exp.f32_atomic_add              : PASS (global=256.00 exp=256.00, shared=16.00 exp=16.00)
+  exp.f64_math                    : PASS (cancel=0.250000 exp=0.25, sqrt=2000000.062500 exp=2000000.0625)
+  exp.f64_torture                 : PASS (dvec4=22.5 div=5.50 fma=53.0 i64=-999999999877 u64=1000000000456 inf=1 nan=1,0,1)
+  exp.shader_object               : PASS (rgba=[0,255,0,255])
+  exp.many_cmdbufs_4096           : PASS (submit=0 wait=0 bad=0/4096)
+  exp.trig_sincos                 : PASS (max_err=2.53518e-05)
+  exp.fb_local_barrier_overdraw   : PASS (rgba=[255,0,128,255])
+  exp.depth_bounds                : PASS (L=[64,0,0] z=0.20 M=[255,255,255] z=0.90 R=[0,0,64] z=0.10 ND=[0,255,255])
+  exp.inherited_queries           : PASS (samples=4096 prims=1)
+  exp.sparse_buffer_bind         : PASS (bind=0 align=65536 bound=0xcafe1234 mem=0xcafe1234 hole=0xaaaaaaaa)
+  exp.sparse_image2d             : PASS (bind=0 sreq=1 gran=128x128 px0=0xff00ff00 pxMid=0xff00ff00)
+SUMMARY: fails=0
+RUN 19 exp3
+WARNING: panvk is not a conformant Vulkan implementation, testing use only.
+=== vk_probe_g720_v2: exp3.so ===
+Device: PanVK-G720 MC7 | Exts: 192
+Features: minLod=1 eds3_neg1=1 eds2_patch=1 f32_buf_add=1 f32_shr_add=1 f64=1 shaderObj=1 sparseB=1 sparseBuf=1 sparseImg2D=1
+  feat.shaderResourceMinLod_grad   : PASS (minLod=0:[1.0,0.0], minLod=1:[0.0,1.0])
+  feat.eds3_DepthClipNeg1To1     : PASS (z=-0.5 off=0 on=255)
+  feat.eds2_PatchControlPoints    : PASS (rgba=[0,255,0,255])
+  exp.f32_atomic_add              : PASS (global=256.00 exp=256.00, shared=16.00 exp=16.00)
+  exp.f64_math                    : PASS (cancel=0.250000 exp=0.25, sqrt=2000000.062500 exp=2000000.0625)
+  exp.f64_torture                 : PASS (dvec4=22.5 div=5.50 fma=53.0 i64=-999999999877 u64=1000000000456 inf=1 nan=1,0,1)
+  exp.shader_object               : PASS (rgba=[0,255,0,255])
+  exp.many_cmdbufs_4096           : PASS (submit=0 wait=0 bad=0/4096)
+  exp.trig_sincos                 : PASS (max_err=2.53518e-05)
+  exp.fb_local_barrier_overdraw   : PASS (rgba=[255,0,128,255])
+  exp.depth_bounds                : PASS (L=[64,0,0] z=0.20 M=[255,255,255] z=0.90 R=[0,0,64] z=0.10 ND=[0,255,255])
+  exp.inherited_queries           : PASS (samples=4096 prims=1)
+  exp.sparse_buffer_bind         : PASS (bind=0 align=65536 bound=0xcafe1234 mem=0xcafe1234 hole=0xaaaaaaaa)
+  exp.sparse_image2d             : PASS (bind=0 sreq=1 gran=128x128 px0=0xff00ff00 pxMid=0xff00ff00)
+SUMMARY: fails=0
+RUN 20 exp3
+WARNING: panvk is not a conformant Vulkan implementation, testing use only.
+=== vk_probe_g720_v2: exp3.so ===
+Device: PanVK-G720 MC7 | Exts: 192
+Features: minLod=1 eds3_neg1=1 eds2_patch=1 f32_buf_add=1 f32_shr_add=1 f64=1 shaderObj=1 sparseB=1 sparseBuf=1 sparseImg2D=1
+  feat.shaderResourceMinLod_grad   : PASS (minLod=0:[1.0,0.0], minLod=1:[0.0,1.0])
+  feat.eds3_DepthClipNeg1To1     : PASS (z=-0.5 off=0 on=255)
+  feat.eds2_PatchControlPoints    : PASS (rgba=[0,255,0,255])
+  exp.f32_atomic_add              : PASS (global=256.00 exp=256.00, shared=16.00 exp=16.00)
+  exp.f64_math                    : PASS (cancel=0.250000 exp=0.25, sqrt=2000000.062500 exp=2000000.0625)
+  exp.f64_torture                 : PASS (dvec4=22.5 div=5.50 fma=53.0 i64=-999999999877 u64=1000000000456 inf=1 nan=1,0,1)
+  exp.shader_object               : PASS (rgba=[0,255,0,255])
+  exp.many_cmdbufs_4096           : PASS (submit=0 wait=0 bad=0/4096)
+  exp.trig_sincos                 : PASS (max_err=2.53518e-05)
+  exp.fb_local_barrier_overdraw   : PASS (rgba=[255,0,128,255])
+  exp.depth_bounds                : PASS (L=[64,0,0] z=0.20 M=[255,255,255] z=0.90 R=[0,0,64] z=0.10 ND=[0,255,255])
+  exp.inherited_queries           : PASS (samples=4096 prims=1)
+  exp.sparse_buffer_bind         : PASS (bind=0 align=65536 bound=0xcafe1234 mem=0xcafe1234 hole=0xaaaaaaaa)
+  exp.sparse_image2d             : PASS (bind=0 sreq=1 gran=128x128 px0=0xff00ff00 pxMid=0xff00ff00)
+SUMMARY: fails=0
+RUN 21 exp3
+WARNING: panvk is not a conformant Vulkan implementation, testing use only.
+=== vk_probe_g720_v2: exp3.so ===
+Device: PanVK-G720 MC7 | Exts: 192
+Features: minLod=1 eds3_neg1=1 eds2_patch=1 f32_buf_add=1 f32_shr_add=1 f64=1 shaderObj=1 sparseB=1 sparseBuf=1 sparseImg2D=1
+  feat.shaderResourceMinLod_grad   : PASS (minLod=0:[1.0,0.0], minLod=1:[0.0,1.0])
+  feat.eds3_DepthClipNeg1To1     : PASS (z=-0.5 off=0 on=255)
+  feat.eds2_PatchControlPoints    : PASS (rgba=[0,255,0,255])
+  exp.f32_atomic_add              : PASS (global=256.00 exp=256.00, shared=16.00 exp=16.00)
+  exp.f64_math                    : PASS (cancel=0.250000 exp=0.25, sqrt=2000000.062500 exp=2000000.0625)
+  exp.f64_torture                 : PASS (dvec4=22.5 div=5.50 fma=53.0 i64=-999999999877 u64=1000000000456 inf=1 nan=1,0,1)
+  exp.shader_object               : PASS (rgba=[0,255,0,255])
+  exp.many_cmdbufs_4096           : PASS (submit=0 wait=0 bad=0/4096)
+  exp.trig_sincos                 : PASS (max_err=2.53518e-05)
+  exp.fb_local_barrier_overdraw   : PASS (rgba=[255,0,128,255])
+  exp.depth_bounds                : PASS (L=[64,0,0] z=0.20 M=[255,255,255] z=0.90 R=[0,0,64] z=0.10 ND=[0,255,255])
+  exp.inherited_queries           : PASS (samples=4096 prims=1)
+  exp.sparse_buffer_bind         : PASS (bind=0 align=65536 bound=0xcafe1234 mem=0xcafe1234 hole=0xaaaaaaaa)
+  exp.sparse_image2d             : PASS (bind=0 sreq=1 gran=128x128 px0=0xff00ff00 pxMid=0xff00ff00)
+SUMMARY: fails=0
+RUN 22 exp3
+WARNING: panvk is not a conformant Vulkan implementation, testing use only.
+=== vk_probe_g720_v2: exp3.so ===
+Device: PanVK-G720 MC7 | Exts: 192
+Features: minLod=1 eds3_neg1=1 eds2_patch=1 f32_buf_add=1 f32_shr_add=1 f64=1 shaderObj=1 sparseB=1 sparseBuf=1 sparseImg2D=1
+  feat.shaderResourceMinLod_grad   : PASS (minLod=0:[1.0,0.0], minLod=1:[0.0,1.0])
+  feat.eds3_DepthClipNeg1To1     : PASS (z=-0.5 off=0 on=255)
+  feat.eds2_PatchControlPoints    : PASS (rgba=[0,255,0,255])
+  exp.f32_atomic_add              : PASS (global=256.00 exp=256.00, shared=16.00 exp=16.00)
+  exp.f64_math                    : PASS (cancel=0.250000 exp=0.25, sqrt=2000000.062500 exp=2000000.0625)
+  exp.f64_torture                 : PASS (dvec4=22.5 div=5.50 fma=53.0 i64=-999999999877 u64=1000000000456 inf=1 nan=1,0,1)
+  exp.shader_object               : PASS (rgba=[0,255,0,255])
+  exp.many_cmdbufs_4096           : PASS (submit=0 wait=0 bad=0/4096)
+  exp.trig_sincos                 : PASS (max_err=2.53518e-05)
+  exp.fb_local_barrier_overdraw   : PASS (rgba=[255,0,128,255])
+  exp.depth_bounds                : PASS (L=[64,0,0] z=0.20 M=[255,255,255] z=0.90 R=[0,0,64] z=0.10 ND=[0,255,255])
+  exp.inherited_queries           : PASS (samples=4096 prims=1)
+  exp.sparse_buffer_bind         : PASS (bind=0 align=65536 bound=0xcafe1234 mem=0xcafe1234 hole=0xaaaaaaaa)
+  exp.sparse_image2d             : PASS (bind=0 sreq=1 gran=128x128 px0=0xff00ff00 pxMid=0xff00ff00)
+SUMMARY: fails=0
+RUN 23 exp3
+WARNING: panvk is not a conformant Vulkan implementation, testing use only.
+=== vk_probe_g720_v2: exp3.so ===
+Device: PanVK-G720 MC7 | Exts: 192
+Features: minLod=1 eds3_neg1=1 eds2_patch=1 f32_buf_add=1 f32_shr_add=1 f64=1 shaderObj=1 sparseB=1 sparseBuf=1 sparseImg2D=1
+  feat.shaderResourceMinLod_grad   : PASS (minLod=0:[1.0,0.0], minLod=1:[0.0,1.0])
+  feat.eds3_DepthClipNeg1To1     : PASS (z=-0.5 off=0 on=255)
+  feat.eds2_PatchControlPoints    : PASS (rgba=[0,255,0,255])
+  exp.f32_atomic_add              : PASS (global=256.00 exp=256.00, shared=16.00 exp=16.00)
+  exp.f64_math                    : PASS (cancel=0.250000 exp=0.25, sqrt=2000000.062500 exp=2000000.0625)
+  exp.f64_torture                 : PASS (dvec4=22.5 div=5.50 fma=53.0 i64=-999999999877 u64=1000000000456 inf=1 nan=1,0,1)
+  exp.shader_object               : PASS (rgba=[0,255,0,255])
+  exp.many_cmdbufs_4096           : PASS (submit=0 wait=0 bad=0/4096)
+  exp.trig_sincos                 : PASS (max_err=2.53518e-05)
+  exp.fb_local_barrier_overdraw   : PASS (rgba=[255,0,128,255])
+  exp.depth_bounds                : PASS (L=[64,0,0] z=0.20 M=[255,255,255] z=0.90 R=[0,0,64] z=0.10 ND=[0,255,255])
+  exp.inherited_queries           : PASS (samples=4096 prims=1)
+  exp.sparse_buffer_bind         : PASS (bind=0 align=65536 bound=0xcafe1234 mem=0xcafe1234 hole=0xaaaaaaaa)
+  exp.sparse_image2d             : PASS (bind=0 sreq=1 gran=128x128 px0=0xff00ff00 pxMid=0xff00ff00)
+SUMMARY: fails=0
+RUN 24 exp3
+WARNING: panvk is not a conformant Vulkan implementation, testing use only.
+=== vk_probe_g720_v2: exp3.so ===
+Device: PanVK-G720 MC7 | Exts: 192
+Features: minLod=1 eds3_neg1=1 eds2_patch=1 f32_buf_add=1 f32_shr_add=1 f64=1 shaderObj=1 sparseB=1 sparseBuf=1 sparseImg2D=1
+  feat.shaderResourceMinLod_grad   : PASS (minLod=0:[1.0,0.0], minLod=1:[0.0,1.0])
+  feat.eds3_DepthClipNeg1To1     : PASS (z=-0.5 off=0 on=255)
+  feat.eds2_PatchControlPoints    : PASS (rgba=[0,255,0,255])
+  exp.f32_atomic_add              : PASS (global=256.00 exp=256.00, shared=16.00 exp=16.00)
+  exp.f64_math                    : PASS (cancel=0.250000 exp=0.25, sqrt=2000000.062500 exp=2000000.0625)
+  exp.f64_torture                 : PASS (dvec4=22.5 div=5.50 fma=53.0 i64=-999999999877 u64=1000000000456 inf=1 nan=1,0,1)
+  exp.shader_object               : PASS (rgba=[0,255,0,255])
+  exp.many_cmdbufs_4096           : PASS (submit=0 wait=0 bad=0/4096)
+  exp.trig_sincos                 : PASS (max_err=2.53518e-05)
+  exp.fb_local_barrier_overdraw   : PASS (rgba=[255,0,128,255])
+  exp.depth_bounds                : PASS (L=[64,0,0] z=0.20 M=[255,255,255] z=0.90 R=[0,0,64] z=0.10 ND=[0,255,255])
+  exp.inherited_queries           : PASS (samples=4096 prims=1)
+  exp.sparse_buffer_bind         : PASS (bind=0 align=65536 bound=0xcafe1234 mem=0xcafe1234 hole=0xaaaaaaaa)
+  exp.sparse_image2d             : PASS (bind=0 sreq=1 gran=128x128 px0=0xff00ff00 pxMid=0xff00ff00)
+SUMMARY: fails=0
+RUN 25 exp3
+WARNING: panvk is not a conformant Vulkan implementation, testing use only.
+=== vk_probe_g720_v2: exp3.so ===
+Device: PanVK-G720 MC7 | Exts: 192
+Features: minLod=1 eds3_neg1=1 eds2_patch=1 f32_buf_add=1 f32_shr_add=1 f64=1 shaderObj=1 sparseB=1 sparseBuf=1 sparseImg2D=1
+  feat.shaderResourceMinLod_grad   : PASS (minLod=0:[1.0,0.0], minLod=1:[0.0,1.0])
+  feat.eds3_DepthClipNeg1To1     : PASS (z=-0.5 off=0 on=255)
+  feat.eds2_PatchControlPoints    : PASS (rgba=[0,255,0,255])
+  exp.f32_atomic_add              : PASS (global=256.00 exp=256.00, shared=16.00 exp=16.00)
+  exp.f64_math                    : PASS (cancel=0.250000 exp=0.25, sqrt=2000000.062500 exp=2000000.0625)
+  exp.f64_torture                 : PASS (dvec4=22.5 div=5.50 fma=53.0 i64=-999999999877 u64=1000000000456 inf=1 nan=1,0,1)
+  exp.shader_object               : PASS (rgba=[0,255,0,255])
+  exp.many_cmdbufs_4096           : PASS (submit=0 wait=0 bad=0/4096)
+  exp.trig_sincos                 : PASS (max_err=2.53518e-05)
+  exp.fb_local_barrier_overdraw   : PASS (rgba=[255,0,128,255])
+  exp.depth_bounds                : PASS (L=[64,0,0] z=0.20 M=[255,255,255] z=0.90 R=[0,0,64] z=0.10 ND=[0,255,255])
+  exp.inherited_queries           : PASS (samples=4096 prims=1)
+  exp.sparse_buffer_bind         : PASS (bind=0 align=65536 bound=0xcafe1234 mem=0xcafe1234 hole=0xaaaaaaaa)
+  exp.sparse_image2d             : PASS (bind=0 sreq=1 gran=128x128 px0=0xff00ff00 pxMid=0xff00ff00)
+SUMMARY: fails=0
+RUN 26 exp3
+WARNING: panvk is not a conformant Vulkan implementation, testing use only.
+=== vk_probe_g720_v2: exp3.so ===
+Device: PanVK-G720 MC7 | Exts: 192
+Features: minLod=1 eds3_neg1=1 eds2_patch=1 f32_buf_add=1 f32_shr_add=1 f64=1 shaderObj=1 sparseB=1 sparseBuf=1 sparseImg2D=1
+  feat.shaderResourceMinLod_grad   : PASS (minLod=0:[1.0,0.0], minLod=1:[0.0,1.0])
+  feat.eds3_DepthClipNeg1To1     : PASS (z=-0.5 off=0 on=255)
+  feat.eds2_PatchControlPoints    : PASS (rgba=[0,255,0,255])
+  exp.f32_atomic_add              : PASS (global=256.00 exp=256.00, shared=16.00 exp=16.00)
+  exp.f64_math                    : PASS (cancel=0.250000 exp=0.25, sqrt=2000000.062500 exp=2000000.0625)
+  exp.f64_torture                 : PASS (dvec4=22.5 div=5.50 fma=53.0 i64=-999999999877 u64=1000000000456 inf=1 nan=1,0,1)
+  exp.shader_object               : PASS (rgba=[0,255,0,255])
+  exp.many_cmdbufs_4096           : PASS (submit=0 wait=0 bad=0/4096)
+  exp.trig_sincos                 : PASS (max_err=2.53518e-05)
+  exp.fb_local_barrier_overdraw   : PASS (rgba=[255,0,128,255])
+  exp.depth_bounds                : PASS (L=[64,0,0] z=0.20 M=[255,255,255] z=0.90 R=[0,0,64] z=0.10 ND=[0,255,255])
+  exp.inherited_queries           : PASS (samples=4096 prims=1)
+  exp.sparse_buffer_bind         : PASS (bind=0 align=65536 bound=0xcafe1234 mem=0xcafe1234 hole=0xaaaaaaaa)
+  exp.sparse_image2d             : PASS (bind=0 sreq=1 gran=128x128 px0=0xff00ff00 pxMid=0xff00ff00)
+SUMMARY: fails=0
+RUN 27 exp3
+WARNING: panvk is not a conformant Vulkan implementation, testing use only.
+=== vk_probe_g720_v2: exp3.so ===
+Device: PanVK-G720 MC7 | Exts: 192
+Features: minLod=1 eds3_neg1=1 eds2_patch=1 f32_buf_add=1 f32_shr_add=1 f64=1 shaderObj=1 sparseB=1 sparseBuf=1 sparseImg2D=1
+  feat.shaderResourceMinLod_grad   : PASS (minLod=0:[1.0,0.0], minLod=1:[0.0,1.0])
+  feat.eds3_DepthClipNeg1To1     : PASS (z=-0.5 off=0 on=255)
+  feat.eds2_PatchControlPoints    : PASS (rgba=[0,255,0,255])
+  exp.f32_atomic_add              : PASS (global=256.00 exp=256.00, shared=16.00 exp=16.00)
+  exp.f64_math                    : PASS (cancel=0.250000 exp=0.25, sqrt=2000000.062500 exp=2000000.0625)
+  exp.f64_torture                 : PASS (dvec4=22.5 div=5.50 fma=53.0 i64=-999999999877 u64=1000000000456 inf=1 nan=1,0,1)
+  exp.shader_object               : PASS (rgba=[0,255,0,255])
+  exp.many_cmdbufs_4096           : PASS (submit=0 wait=0 bad=0/4096)
+  exp.trig_sincos                 : PASS (max_err=2.53518e-05)
+  exp.fb_local_barrier_overdraw   : PASS (rgba=[255,0,128,255])
+  exp.depth_bounds                : PASS (L=[64,0,0] z=0.20 M=[255,255,255] z=0.90 R=[0,0,64] z=0.10 ND=[0,255,255])
+  exp.inherited_queries           : PASS (samples=4096 prims=1)
+  exp.sparse_buffer_bind         : PASS (bind=0 align=65536 bound=0xcafe1234 mem=0xcafe1234 hole=0xaaaaaaaa)
+  exp.sparse_image2d             : PASS (bind=0 sreq=1 gran=128x128 px0=0xff00ff00 pxMid=0xff00ff00)
+SUMMARY: fails=0
+RUN 28 exp3
+WARNING: panvk is not a conformant Vulkan implementation, testing use only.
+=== vk_probe_g720_v2: exp3.so ===
+Device: PanVK-G720 MC7 | Exts: 192
+Features: minLod=1 eds3_neg1=1 eds2_patch=1 f32_buf_add=1 f32_shr_add=1 f64=1 shaderObj=1 sparseB=1 sparseBuf=1 sparseImg2D=1
+  feat.shaderResourceMinLod_grad   : PASS (minLod=0:[1.0,0.0], minLod=1:[0.0,1.0])
+  feat.eds3_DepthClipNeg1To1     : PASS (z=-0.5 off=0 on=255)
+  feat.eds2_PatchControlPoints    : PASS (rgba=[0,255,0,255])
+  exp.f32_atomic_add              : PASS (global=256.00 exp=256.00, shared=16.00 exp=16.00)
+  exp.f64_math                    : PASS (cancel=0.250000 exp=0.25, sqrt=2000000.062500 exp=2000000.0625)
+  exp.f64_torture                 : PASS (dvec4=22.5 div=5.50 fma=53.0 i64=-999999999877 u64=1000000000456 inf=1 nan=1,0,1)
+  exp.shader_object               : PASS (rgba=[0,255,0,255])
+  exp.many_cmdbufs_4096           : PASS (submit=0 wait=0 bad=0/4096)
+  exp.trig_sincos                 : PASS (max_err=2.53518e-05)
+  exp.fb_local_barrier_overdraw   : PASS (rgba=[255,0,128,255])
+  exp.depth_bounds                : PASS (L=[64,0,0] z=0.20 M=[255,255,255] z=0.90 R=[0,0,64] z=0.10 ND=[0,255,255])
+  exp.inherited_queries           : PASS (samples=4096 prims=1)
+  exp.sparse_buffer_bind         : PASS (bind=0 align=65536 bound=0xcafe1234 mem=0xcafe1234 hole=0xaaaaaaaa)
+  exp.sparse_image2d             : PASS (bind=0 sreq=1 gran=128x128 px0=0xff00ff00 pxMid=0xff00ff00)
+SUMMARY: fails=0
+RUN 29 exp3
+WARNING: panvk is not a conformant Vulkan implementation, testing use only.
+=== vk_probe_g720_v2: exp3.so ===
+Device: PanVK-G720 MC7 | Exts: 192
+Features: minLod=1 eds3_neg1=1 eds2_patch=1 f32_buf_add=1 f32_shr_add=1 f64=1 shaderObj=1 sparseB=1 sparseBuf=1 sparseImg2D=1
+  feat.shaderResourceMinLod_grad   : PASS (minLod=0:[1.0,0.0], minLod=1:[0.0,1.0])
+  feat.eds3_DepthClipNeg1To1     : PASS (z=-0.5 off=0 on=255)
+  feat.eds2_PatchControlPoints    : PASS (rgba=[0,255,0,255])
+  exp.f32_atomic_add              : PASS (global=256.00 exp=256.00, shared=16.00 exp=16.00)
+  exp.f64_math                    : PASS (cancel=0.250000 exp=0.25, sqrt=2000000.062500 exp=2000000.0625)
+  exp.f64_torture                 : PASS (dvec4=22.5 div=5.50 fma=53.0 i64=-999999999877 u64=1000000000456 inf=1 nan=1,0,1)
+  exp.shader_object               : PASS (rgba=[0,255,0,255])
+  exp.many_cmdbufs_4096           : PASS (submit=0 wait=0 bad=0/4096)
+  exp.trig_sincos                 : PASS (max_err=2.53518e-05)
+  exp.fb_local_barrier_overdraw   : PASS (rgba=[255,0,128,255])
+  exp.depth_bounds                : PASS (L=[64,0,0] z=0.20 M=[255,255,255] z=0.90 R=[0,0,64] z=0.10 ND=[0,255,255])
+  exp.inherited_queries           : PASS (samples=4096 prims=1)
+  exp.sparse_buffer_bind         : PASS (bind=0 align=65536 bound=0xcafe1234 mem=0xcafe1234 hole=0xaaaaaaaa)
+  exp.sparse_image2d             : PASS (bind=0 sreq=1 gran=128x128 px0=0xff00ff00 pxMid=0xff00ff00)
+SUMMARY: fails=0
+RUN 30 exp3
+WARNING: panvk is not a conformant Vulkan implementation, testing use only.
+=== vk_probe_g720_v2: exp3.so ===
+Device: PanVK-G720 MC7 | Exts: 192
+Features: minLod=1 eds3_neg1=1 eds2_patch=1 f32_buf_add=1 f32_shr_add=1 f64=1 shaderObj=1 sparseB=1 sparseBuf=1 sparseImg2D=1
+  feat.shaderResourceMinLod_grad   : PASS (minLod=0:[1.0,0.0], minLod=1:[0.0,1.0])
+  feat.eds3_DepthClipNeg1To1     : PASS (z=-0.5 off=0 on=255)
+  feat.eds2_PatchControlPoints    : PASS (rgba=[0,255,0,255])
+  exp.f32_atomic_add              : PASS (global=256.00 exp=256.00, shared=16.00 exp=16.00)
+  exp.f64_math                    : PASS (cancel=0.250000 exp=0.25, sqrt=2000000.062500 exp=2000000.0625)
+  exp.f64_torture                 : PASS (dvec4=22.5 div=5.50 fma=53.0 i64=-999999999877 u64=1000000000456 inf=1 nan=1,0,1)
+  exp.shader_object               : PASS (rgba=[0,255,0,255])
+  exp.many_cmdbufs_4096           : PASS (submit=0 wait=0 bad=0/4096)
+  exp.trig_sincos                 : PASS (max_err=2.53518e-05)
+  exp.fb_local_barrier_overdraw   : PASS (rgba=[255,0,128,255])
+  exp.depth_bounds                : PASS (L=[64,0,0] z=0.20 M=[255,255,255] z=0.90 R=[0,0,64] z=0.10 ND=[0,255,255])
+  exp.inherited_queries           : PASS (samples=4096 prims=1)
+  exp.sparse_buffer_bind         : PASS (bind=0 align=65536 bound=0xcafe1234 mem=0xcafe1234 hole=0xaaaaaaaa)
+  exp.sparse_image2d             : PASS (bind=0 sreq=1 gran=128x128 px0=0xff00ff00 pxMid=0xff00ff00)
+SUMMARY: fails=0
