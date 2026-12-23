@@ -1,9 +1,9 @@
-# VegaVK Engineering Log — Bugs, Kernel Findings & Disaster Recovery
+# VegaVK Engineering Log — Kernel findings and fixes
 
 **Author:** [DavidVega707](https://github.com/DavidVega707)  
 **Device:** POCO X7 Pro (`2412DPC0AG`, MediaTek Dimensity 8400 / `mt6899`, Mali-G720 MC7, `mali_kbase` r49 CSF 1.0)
 
-This document records the real hardware/kernel issues encountered while building **VegaVK**, how each one was diagnosed on device, and how to rebuild the entire driver from scratch if the local workspace is ever lost.
+Historical findings through v1.2.3. Recommendations refer to the versions tested at the time.
 
 ---
 
@@ -72,29 +72,3 @@ This document records the real hardware/kernel issues encountered while building
   - **Direct wait & `wake_efd` (`0020`–`0023`):** `kbase_csf_direct_begin/wait/end` with `held_dev`, `eventfd` `wake_efd`, `2 ms` `direct_cooldown`, and `c->thread_started = false` before `pthread_join`.
   - **HW doorbell fast-path & zero-alloc submit (`0024`):** Touches `r->io` doorbell directly when `CS_ACTIVE` (skipping `KBASE_IOCTL_CS_QUEUE_KICK`), drops duplicate ring-end `FLUSH_CACHE2`, uses `inline_signals[4]` / stack `signals[8]`, requests high CSF priority (`0` with fallback to `MEDIUM`), and caps `kbase_csf_direct_wait` slices at `1.5 ms` for the first `32 ms` to prevent MT6899 deep C-states (`cpuoff-b`/`clusteroff-b`/`mcusysoff-b`).
   - **Verified vs `faux_rc8` on POCO X7 Pro:** `wls_breakdown` `tot=12.47 ms` (vs `12.53/12.86 ms`), `sub=0.02–0.03 ms` (vs `0.04 ms`), `gpu=12.00 ms` (vs `12.07–12.11 ms`), `bench_barriers=1.58 ms` (1.75x faster), `bench_tess_vb=7.58 ms` (1.39x faster); `vk_probe_g720` `25/25 PASS`, `vk_probe_g720_v2` `12/12 PASS (fails=0)`, `logcat` 0 errors.
-
----
-
-## 2. Full Disaster Recovery (Rebuild Everything From Zero)
-
-If you ever lose your local environment, you can rebuild the exact driver binaries from this repository alone:
-
-1. **Clone the base `mali_kbase` Mesa port:**
-   ```bash
-   git clone https://github.com/JimVulkan/mali-panvk.git
-   cd mali-panvk
-   ```
-2. **Apply all 19 VegaVK stable patches in order (`v1.2.2-stable`), plus `patches/exp/*.patch` for `v1.2.3-exp`:**
-   ```bash
-   git am /path/to/VegaVK/patches/*.patch
-   # Optional for v1.2.3-exp:
-   git am /path/to/VegaVK/patches/exp/*.patch
-   ```
-3. **Configure & build with Android NDK (r27c, API 31) and Meson/Ninja (`-Dbuildtype=release` for `-O3`):**
-   See [`PLAN_COMPILACION_PANVK_G720_LINUX.md`](PLAN_COMPILACION_PANVK_G720_LINUX.md) for the exact Meson cross-file and flags, then run:
-   ```bash
-   ninja -C build-android -j4 src/panfrost/vulkan/libvulkan_panfrost.so
-   llvm-strip --strip-unneeded -o libvulkan_panfrost.so build-android/src/panfrost/vulkan/libvulkan_panfrost.so
-   ```
-4. **Verify on device with the probes in `probes/`:**
-   Compile `probes/vk_probe_g720.c` and `probes/vk_probe_g720_v2.c` with `aarch64-linux-android31-clang` and run them over `adb` against `/data/local/tmp/libvulkan_custom.so`.

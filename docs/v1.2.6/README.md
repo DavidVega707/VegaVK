@@ -56,6 +56,10 @@ RC1 omite las dos pruebas dispersas por ronda. La experimental superó las compr
 
 Estos resultados corresponden a pruebas Vulkan aisladas. Quedan pendientes las comparaciones de FPS, temperatura y estabilidad en sesiones largas con emuladores. PanVK en esta compilación carece de certificación de conformidad Vulkan.
 
+## Compatibilidad con Eden
+
+Se han reportado sombras desplazadas y nubes ausentes. Falta confirmar la variante y reproducir la escena. Si te ocurre, incluye una captura y la configuración gráfica del emulador.
+
 ## Cómo informar de un problema
 
 Abre un [issue](https://github.com/DavidVega707/VegaVK/issues) con el modelo de teléfono, versión de Android, variante del driver, emulador y versión, juego, resolución, escena y pasos para reproducir el fallo. Indica si ocurre también con el controlador anterior. Si adjuntas registros, elimina los datos personales.
