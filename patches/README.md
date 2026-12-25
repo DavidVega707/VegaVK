@@ -1,0 +1,13 @@
+# Patch Series Index
+
+Patches are grouped chronologically by VegaVK release line. Full source branches live in [`DavidVega707/mali-panvk`](https://github.com/DavidVega707/mali-panvk).
+
+| Folder | Release Line | Contents |
+| :--- | :--- | :--- |
+| [`v1.0.5-v1.0.6/`](v1.0.5-v1.0.6/) | `v1.0.5` – `v1.0.6` | `0001`–`0006`: baseline bring-up, utrace revert, EDS3 polygon mode, ASTC encoders. |
+| [`v1.1.0-v1.2.2/`](v1.1.0-v1.2.2/) | `v1.1.0` – `v1.2.2` | `0007`–`0019`: dynamic states, `shaderObject`, `shaderFloat64`, `depthBounds`, inherited queries, `stack_calls`, `fpow`, cache limits. |
+| [`v1.2.3-exp/`](v1.2.3-exp/) | `v1.2.3-exp` | `0020`–`0024`: `kbase` zero-pump, direct wait, wake efd cooldown, doorbell fast-path, zero-alloc submit, CSF priority. |
+| [`v1.2.4/`](v1.2.4/) | `v1.2.4` | `01`–`04`: `r1` fix, JimVulkan r11, Eden/Mesa 26.3.2 backports, RAM-scaled heap & perf toggles. |
+| [`v1.2.6/`](v1.2.6/) | `v1.2.6` | `01`–`03`: `rc1` conservative MRT/CSF/IDVS, `exp-sparse`, `exp-va`. |
+| [`v1.2.7/`](v1.2.7/) | **`v1.2.7`** | `0001`–`0008`: full **`v1.2.7-rc12`** series on top of `v1.2.6-rc1`. |
+| [`v1.2.7/exp-sparse8/`](v1.2.7/exp-sparse8/) | **`v1.2.7-exp-sparse8`** | `0001`–`0002`: `EXT_depth_bias_control.floatRepresentation` + `rc12` parity delta. |
