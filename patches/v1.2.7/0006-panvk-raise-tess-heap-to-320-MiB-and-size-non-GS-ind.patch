@@ -1,0 +1,65 @@
+From d3205c61c371c1df09fff2fe3385dfea2b440bba Mon Sep 17 00:00:00 2001
+From: VegaVK build <vegavk@local>
+Date: Wed, 23 Dec 2026 21:48:40 -0600
+Subject: [PATCH 6/8] panvk: raise tess heap to 320 MiB and size non-GS index
+ cap dynamically
+
+---
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c | 17 +++++++++++++----
+ src/panfrost/vulkan/panvk_gs.h              |  2 +-
+ 2 files changed, 14 insertions(+), 5 deletions(-)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index 755d9ff..7c62e08 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -4443,11 +4443,22 @@ tess_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw, u
+    if (!nr_patches || !recs || (uint64_t)nr_patches * tcs->gs.tcs_output_stride > (64u << 20))
+       return;
+ 
++   /* Partition dev->tess_heap into a poly_heap (COUNT/prefix_sum/domain points)
++    * and an output arena for tes_pos/tes_idx/tes_gen. Size the non-GS index cap
++    * dynamically to fill the arena safely without ever exceeding JOB_SIZE_X (65535 wg). */
++   const uint32_t poly_heap_limit = 64u << 20;
++   const uint32_t arena_cap = PANVK_TESS_HEAP_SIZE - poly_heap_limit;
++   const uint32_t per_idx_bytes = 16u + 4u + tes->gs.rec_stride;
++   const uint32_t max_wg_indices = 65535u * PANVK_GS_WORKGROUP_SIZE;
++   const uint32_t arena_max_indices =
++      MIN2(max_wg_indices, ((arena_cap - 4096u) / per_idx_bytes) & ~63u);
++   const uint32_t max_indices = gs ? PANVK_TESS_MAX_INDICES : arena_max_indices;
++
+    /* 64 is maxTessellationGenerationLevel, where a quad domain is 64x64 quads of two
+     * triangles. */
+    const uint32_t cap =
+-      indirect ? PANVK_TESS_MAX_INDICES
+-               : MIN2((uint64_t)nr_patches * 64 * 64 * 6, PANVK_TESS_MAX_INDICES);
++      indirect ? MIN2(PANVK_TESS_MAX_INDICES, max_indices)
++               : MIN2((uint64_t)nr_patches * 64 * 64 * 6, max_indices);
+ 
+    enum tess_primitive_mode prim;
+    enum gl_tess_spacing spacing;
+@@ -4479,8 +4490,6 @@ tess_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw, u
+    /* When there is no GS, ring-allocate tes_pos/tes_idx/tes_gen in the upper
+     * 48 MiB of dev->tess_heap, only waiting when the ring wraps so small
+     * consecutive tess draws pipeline without per-draw tiler drains. */
+-   const uint32_t poly_heap_limit = 16u << 20;
+-   const uint32_t arena_cap = PANVK_TESS_HEAP_SIZE - poly_heap_limit;
+    const uint32_t tes_pos_sz = ALIGN_POT(cap * 16u, 64);
+    const uint32_t tes_idx_sz = ALIGN_POT(cap * 4u, 64);
+    const uint32_t tes_gen_sz = ALIGN_POT(cap * tes->gs.rec_stride, 64);
+diff --git a/src/panfrost/vulkan/panvk_gs.h b/src/panfrost/vulkan/panvk_gs.h
+index 7f99998..54a0467 100644
+--- a/src/panfrost/vulkan/panvk_gs.h
++++ b/src/panfrost/vulkan/panvk_gs.h
+@@ -200,7 +200,7 @@ bool panvk_nir_lower_gs(struct nir_shader *nir, const struct panvk_gs_lower_opti
+ 
+ /* The device heap the tessellator allocates from, and the most indices one draw's tess eval job
+  * runs: its output buffers are sized for this before the GPU knows the real count. */
+-#define PANVK_TESS_HEAP_SIZE    (64u << 20)
++#define PANVK_TESS_HEAP_SIZE    (320u << 20)
+ #define PANVK_TESS_MAX_INDICES  (1u << 18)
+ 
+ /* The tessellator's grid for an indirect draw, whose patch count only the GPU knows: each thread
+-- 
+2.47.3
+

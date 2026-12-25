@@ -1,0 +1,26 @@
+From ccf36c80475887fa14cb27cc453c3af11ef94e7e Mon Sep 17 00:00:00 2001
+From: VegaVK build <vegavk@local>
+Date: Wed, 23 Dec 2026 16:07:29 -0600
+Subject: [PATCH 2/8] panvk: disable workgroup merging for VS-as-compute in
+ GS/tess emulation
+
+---
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index b661d84..ec6f635 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -3801,7 +3801,7 @@ vt_run_compute(struct panvk_cmd_buffer *cmdbuf, const struct panvk_shader_varian
+       cfg.workgroup_size_x = wg_size;
+       cfg.workgroup_size_y = 1;
+       cfg.workgroup_size_z = 1;
+-      cfg.allow_merging_workgroups = !is_compute || shader->info.cs.allow_merging_workgroups;
++      cfg.allow_merging_workgroups = is_compute && shader->info.cs.allow_merging_workgroups;
+    }
+    cs_move32_to(b, cs_sr_reg32(b, COMPUTE, WG_SIZE), wg.opaque[0]);
+    cs_move32_to(b, cs_sr_reg32(b, COMPUTE, JOB_OFFSET_X), 0);
+-- 
+2.47.3
+

@@ -1,0 +1,149 @@
+From ddf940cf411059b33a333b375bccdca4a647d5e8 Mon Sep 17 00:00:00 2001
+From: VegaVK build <vegavk@local>
+Date: Wed, 23 Dec 2026 16:12:12 -0600
+Subject: [PATCH 4/8] panvk: guard viewport_rects load and lower FS vp scissor
+ for isolated GPL
+
+---
+ src/panfrost/vulkan/panvk_vX_shader.c | 70 +++++++++++++++++++--------
+ 1 file changed, 51 insertions(+), 19 deletions(-)
+
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index 545a218..6048e4f 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -695,6 +695,18 @@ fs_may_depth_bounds(const struct vk_graphics_pipeline_state *state)
+    return state->ds->depth.bounds_test.enable;
+ }
+ 
++static bool
++fs_may_multi_viewport(const struct vk_features *features,
++                      const struct vk_graphics_pipeline_state *state)
++{
++   if (PAN_ARCH < 9 || !features->multiViewport)
++      return false;
++   if (!state || !state->vp ||
++       BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_VP_VIEWPORT_COUNT))
++      return true;
++   return state->vp->viewport_count > 1;
++}
++
+ static void
+ panvk_hash_state(struct vk_physical_device *device,
+                  const struct vk_graphics_pipeline_state *state,
+@@ -732,7 +744,9 @@ panvk_hash_state(struct vk_physical_device *device,
+ 
+    if (PAN_ARCH >= 9 && (stages & VK_SHADER_STAGE_FRAGMENT_BIT)) {
+       const bool depth_bounds = fs_may_depth_bounds(state);
++      const bool multi_vp = fs_may_multi_viewport(enabled_features, state);
+       _mesa_blake3_update(&blake3_ctx, &depth_bounds, sizeof(depth_bounds));
++      _mesa_blake3_update(&blake3_ctx, &multi_vp, sizeof(multi_vp));
+    }
+ 
+    if (PAN_ARCH >= 9 && (stages & VK_SHADER_STAGE_VERTEX_BIT)) {
+@@ -2209,25 +2223,35 @@ static bool
+ panvk_nir_lower_viewport_scissor_fs(nir_shader *nir)
+ {
+    nir_variable *in =
+-      nir_variable_create(nir, nir_var_shader_in, glsl_uint_type(), "panvk_viewport_index");
+-   in->data.location = PANVK_GS_VIEWPORT_INDEX_SLOT;
+-   in->data.interpolation = INTERP_MODE_FLAT;
++      nir_find_variable_with_location(nir, nir_var_shader_in,
++                                      PANVK_GS_VIEWPORT_INDEX_SLOT);
++   if (!in) {
++      in = nir_variable_create(nir, nir_var_shader_in, glsl_uint_type(),
++                               "panvk_viewport_index");
++      in->data.location = PANVK_GS_VIEWPORT_INDEX_SLOT;
++      in->data.interpolation = INTERP_MODE_FLAT;
++   }
+ 
+    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+    nir_builder b = nir_builder_at(nir_before_impl(impl));
+ 
+    nir_def *rects = load_sysval(&b, graphics, 64, fs.viewport_rects);
+-   nir_def *idx = nir_umin(&b, nir_load_var(&b, in), nir_imm_int(&b, PANVK_GS_MAX_VIEWPORTS - 1));
+-   nir_def *addr = nir_iadd(&b, rects, nir_u2u64(&b, nir_imul_imm(&b, idx, 16)));
+-   nir_def *r[4];
+-   for (unsigned i = 0; i < 4; i++)
+-      r[i] = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, addr, i * 4), .align_mul = 4);
+-
+-   nir_def *fc = nir_load_frag_coord(&b);
+-   nir_def *x = nir_channel(&b, fc, 0), *y = nir_channel(&b, fc, 1);
+-   nir_def *out = nir_ior(&b, nir_ior(&b, nir_flt(&b, x, r[0]), nir_flt(&b, y, r[1])),
+-                          nir_ior(&b, nir_fge(&b, x, r[2]), nir_fge(&b, y, r[3])));
+-   nir_discard_if(&b, nir_iand(&b, out, nir_ine_imm(&b, rects, 0)));
++   nir_push_if(&b, nir_ine_imm(&b, rects, 0));
++   {
++      nir_def *idx = nir_umin(&b, nir_load_var(&b, in),
++                              nir_imm_int(&b, PANVK_GS_MAX_VIEWPORTS - 1));
++      nir_def *addr = nir_iadd(&b, rects, nir_u2u64(&b, nir_imul_imm(&b, idx, 16)));
++      nir_def *r[4];
++      for (unsigned i = 0; i < 4; i++)
++         r[i] = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, addr, i * 4), .align_mul = 4);
++
++      nir_def *fc = nir_load_frag_coord(&b);
++      nir_def *x = nir_channel(&b, fc, 0), *y = nir_channel(&b, fc, 1);
++      nir_def *out = nir_ior(&b, nir_ior(&b, nir_flt(&b, x, r[0]), nir_flt(&b, y, r[1])),
++                             nir_ior(&b, nir_fge(&b, x, r[2]), nir_fge(&b, y, r[3])));
++      nir_discard_if(&b, out);
++   }
++   nir_pop_if(&b, NULL);
+ 
+    nir_progress(true, impl, nir_metadata_none);
+    return true;
+@@ -2333,7 +2357,7 @@ panvk_compile_shader(struct panvk_device *dev,
+                      struct vk_shader_compile_info *info,
+                      const struct vk_graphics_pipeline_state *state,
+                      const struct pan_varying_layout *vs_varying_layout,
+-                     int prev_clip_count, int prev_cull_count, bool prev_gs_viewport,
++                     int prev_clip_count, int prev_cull_count, int prev_gs_viewport,
+                      const uint32_t *noperspective_varyings,
+                      const VkAllocationCallbacks *pAllocator,
+                      struct vk_shader **shader_out)
+@@ -2614,7 +2638,11 @@ panvk_compile_shader(struct panvk_device *dev,
+          prev_cull_count = 0;
+       }
+       NIR_PASS(_, nir, panvk_nir_lower_clip_cull_fs, prev_clip_count, prev_cull_count);
+-      if (prev_gs_viewport)
++      const bool need_vp_scissor =
++         prev_gs_viewport > 0 ||
++         (prev_gs_viewport < 0 &&
++          fs_may_multi_viewport(&dev->vk.enabled_features, state));
++      if (need_vp_scissor)
+          NIR_PASS(_, nir, panvk_nir_lower_viewport_scissor_fs);
+       if (fs_may_depth_bounds(state))
+          NIR_PASS(_, nir, panvk_nir_lower_depth_bounds_fs);
+@@ -3070,7 +3098,7 @@ compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
+       /* Clip/cull distances the stage before the FS writes; -1 when it is not known here. A
+        * geometry shader passes none on (the emulation does not carry them yet). */
+       int prev_clip_count = -1, prev_cull_count = -1;
+-      bool prev_gs_viewport = false;
++      int prev_gs_viewport = -1;
+       if (infos[i].stage == MESA_SHADER_FRAGMENT && i > 0 &&
+           infos[i - 1].next_stage_mask == VK_SHADER_STAGE_FRAGMENT_BIT) {
+          struct panvk_shader *prev_shader =
+@@ -3079,7 +3107,8 @@ compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
+          if (infos[i - 1].stage == MESA_SHADER_GEOMETRY ||
+              infos[i - 1].stage == MESA_SHADER_TESS_EVAL) {
+             prev_clip_count = prev_cull_count = 0;
+-            prev_gs_viewport = panvk_shader_only_variant(prev_shader)->gs.writes_viewport;
++            prev_gs_viewport =
++               panvk_shader_only_variant(prev_shader)->gs.writes_viewport ? 1 : 0;
+          }
+ 
+          /* The last geometry stage before the FS will always have a HW vertex
+@@ -4009,7 +4038,10 @@ panvk_cmd_bind_shader(struct panvk_cmd_buffer *cmd, const mesa_shader_stage stag
+       break;
+    case MESA_SHADER_TESS_EVAL:
+       /* It runs through the geometry shader emulation (panvk_select_gs, CSF tess_draw). */
+-      cmd->state.gfx.tess.tes = shader;
++      if (cmd->state.gfx.tess.tes != shader) {
++         cmd->state.gfx.tess.tes = shader;
++         gfx_state_set_dirty(cmd, GS);
++      }
+       break;
+    default:
+       assert(!"Unsupported stage");
+-- 
+2.47.3
+

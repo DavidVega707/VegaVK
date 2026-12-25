@@ -1,0 +1,189 @@
+From d9f3d87c53f38d88f7ba223d206402047c633a02 Mon Sep 17 00:00:00 2001
+From: VegaVK build <vegavk@local>
+Date: Wed, 23 Dec 2026 16:17:54 -0600
+Subject: [PATCH] panvk: support experimental EXT_depth_bias_control
+ floatRepresentation
+
+---
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c   | 48 +++++++++++++++++--
+ src/panfrost/vulkan/panvk_cmd_draw.h          |  9 ++--
+ src/panfrost/vulkan/panvk_vX_cmd_draw.c       | 46 ++++++++++++++++--
+ .../vulkan/panvk_vX_physical_device.c         |  3 +-
+ 4 files changed, 95 insertions(+), 11 deletions(-)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index 755d9ff..e8f3a97 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -2554,9 +2554,48 @@ build_zsd(struct panvk_cmd_buffer *cmdbuf, struct pan_earlyzs_state earlyzs,
+       cfg.depth_bias_enable = rs->depth_bias.enable;
+       cfg.depth_function = test_z ? translate_compare_func(ds->depth.compare_op)
+                                   : MALI_FUNC_ALWAYS;
+-      cfg.depth_units = rs->depth_bias.constant_factor;
+-      cfg.depth_factor = rs->depth_bias.slope_factor;
+-      cfg.depth_bias_clamp = rs->depth_bias.clamp;
++      float units = rs->depth_bias.constant_factor;
++      float slope = rs->depth_bias.slope_factor;
++      float clamp = rs->depth_bias.clamp;
++#if PAN_ARCH >= 12
++      if (rs->depth_bias.enable &&
++          rs->depth_bias.representation ==
++             VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT) {
++         const enum pipe_format zfmt =
++            cmdbuf->state.gfx.render.fb.layout.z_format;
++         if (zfmt != PIPE_FORMAT_NONE) {
++            const enum mali_z_internal_format zifmt =
++               pan_get_z_internal_format(zfmt);
++            if (zifmt == MALI_Z_INTERNAL_FORMAT_D16) {
++               units = rs->depth_bias.constant_factor * 65536.0f;
++            } else if (zifmt == MALI_Z_INTERNAL_FORMAT_D24) {
++               units = rs->depth_bias.constant_factor * 16777216.0f;
++            } else if (slope == 0.0f) {
++               float eff = rs->depth_bias.constant_factor;
++               if (clamp > 0.0f)
++                  eff = MIN2(eff, clamp);
++               else if (clamp < 0.0f)
++                  eff = MAX2(eff, clamp);
++               if (eff == 0.0f) {
++                  cfg.depth_bias_enable = false;
++                  units = 0.0f;
++                  clamp = 0.0f;
++               } else {
++                  units = eff > 0.0f ? INFINITY : -INFINITY;
++                  clamp = eff;
++               }
++            } else if (clamp == 0.0f &&
++                       rs->depth_bias.constant_factor != 0.0f) {
++               /* Constant bias is applied via sysvals.viewport.offset.z;
++                * keep only slope_factor on the hardware ZSD path. */
++               units = 0.0f;
++            }
++         }
++      }
++#endif
++      cfg.depth_units = units;
++      cfg.depth_factor = slope;
++      cfg.depth_bias_clamp = clamp;
+    }
+ 
+    *zsd_gpu = zsd.gpu;
+@@ -2581,7 +2620,8 @@ prepare_ds(struct panvk_cmd_buffer *cmdbuf, struct pan_earlyzs_state earlyzs)
+                 dyn_gfx_state_dirty(cmdbuf, RS_DEPTH_BIAS_FACTORS) ||
+                 dyn_gfx_state_dirty(cmdbuf, MS_ALPHA_TO_COVERAGE_ENABLE) ||
+                 dyn_gfx_state_dirty(cmdbuf, INPUT_ATTACHMENT_MAP) ||
+-                fs_user_dirty(cmdbuf) || gfx_state_dirty(cmdbuf, OQ);
++                fs_user_dirty(cmdbuf) || gfx_state_dirty(cmdbuf, OQ) ||
++                gfx_state_dirty(cmdbuf, RENDER_STATE);
+ 
+    if (!dirty)
+       return VK_SUCCESS;
+diff --git a/src/panfrost/vulkan/panvk_cmd_draw.h b/src/panfrost/vulkan/panvk_cmd_draw.h
+index e9bddbe..0c91776 100644
+--- a/src/panfrost/vulkan/panvk_cmd_draw.h
++++ b/src/panfrost/vulkan/panvk_cmd_draw.h
+@@ -217,6 +217,9 @@ struct panvk_cmd_graphics_state {
+    uint32_t idvs_sr[64];
+ #endif
+    struct panvk_graphics_sysvals sysvals;
++   /* Unshifted viewport.offset.z for depth clamp/range when FLOAT depth bias
++    * shifts sysvals.viewport.offset.z on D32_SFLOAT sloped draws. */
++   float vp_offset_z_unbiased;
+ 
+ #if PAN_ARCH < 9
+    struct panvk_shader_link link;
+@@ -436,9 +439,9 @@ panvk_depth_range(const struct panvk_cmd_graphics_state *state,
+    }
+ 
+    float a = vp->depth_clip_negative_one_to_one ?
+-      state->sysvals.viewport.offset.z - state->sysvals.viewport.scale.z :
+-      state->sysvals.viewport.offset.z;
+-   float b = state->sysvals.viewport.offset.z + state->sysvals.viewport.scale.z;
++      state->vp_offset_z_unbiased - state->sysvals.viewport.scale.z :
++      state->vp_offset_z_unbiased;
++   float b = state->vp_offset_z_unbiased + state->sysvals.viewport.scale.z;
+    *z_min = MIN2(a, b);
+    *z_max = MAX2(a, b);
+ }
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+index 16c23e7..d702bc1 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+@@ -13,6 +13,9 @@
+ 
+ #include "kmod/kbase_kmod.h"
+ #include "pan_desc.h"
++#if PAN_ARCH >= 12
++#include "pan_encoder.h"
++#endif
+ #include "pan_util.h"
+ #include "poly/geometry.h"
+ 
+@@ -1050,11 +1053,48 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
+                      (0.5f * viewport->width) + viewport->x);
+       set_gfx_sysval(cmdbuf, dirty_sysvals, viewport.offset.y,
+                      (0.5f * viewport->height) + viewport->y);
+-      set_gfx_sysval(cmdbuf, dirty_sysvals, viewport.offset.z,
+-                     vp->depth_clip_negative_one_to_one ?
+-                        0.5f * (z_min + z_max) : z_min);
++      cmdbuf->state.gfx.vp_offset_z_unbiased =
++         vp->depth_clip_negative_one_to_one ? 0.5f * (z_min + z_max) : z_min;
++   }
++
++#if PAN_ARCH >= 12
++   if (dyn_gfx_state_dirty(cmdbuf, VP_VIEWPORTS) ||
++       dyn_gfx_state_dirty(cmdbuf, VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE) ||
++       dyn_gfx_state_dirty(cmdbuf, RS_DEPTH_CLIP_ENABLE) ||
++       dyn_gfx_state_dirty(cmdbuf, RS_DEPTH_CLAMP_ENABLE) ||
++       dyn_gfx_state_dirty(cmdbuf, RS_DEPTH_BIAS_ENABLE) ||
++       dyn_gfx_state_dirty(cmdbuf, RS_DEPTH_BIAS_FACTORS) ||
++       gfx_state_dirty(cmdbuf, RENDER_STATE)) {
++      const struct vk_rasterization_state *rs =
++         &cmdbuf->vk.dynamic_graphics_state.rs;
++      float bias_z = 0.0f;
++
++      if (rs->depth_bias.enable &&
++          rs->depth_bias.representation ==
++             VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT &&
++          rs->depth_bias.slope_factor != 0.0f &&
++          rs->depth_bias.constant_factor != 0.0f &&
++          rs->depth_bias.clamp == 0.0f) {
++         const enum pipe_format zfmt =
++            cmdbuf->state.gfx.render.fb.layout.z_format;
++         if (zfmt != PIPE_FORMAT_NONE &&
++             pan_get_z_internal_format(zfmt) == MALI_Z_INTERNAL_FORMAT_D32) {
++            bias_z = rs->depth_bias.constant_factor;
++         }
++      }
+ 
++      set_gfx_sysval(cmdbuf, dirty_sysvals, viewport.offset.z,
++                     cmdbuf->state.gfx.vp_offset_z_unbiased + bias_z);
+    }
++#else
++   if (dyn_gfx_state_dirty(cmdbuf, VP_VIEWPORTS) ||
++       dyn_gfx_state_dirty(cmdbuf, VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE) ||
++       dyn_gfx_state_dirty(cmdbuf, RS_DEPTH_CLIP_ENABLE) ||
++       dyn_gfx_state_dirty(cmdbuf, RS_DEPTH_CLAMP_ENABLE)) {
++      set_gfx_sysval(cmdbuf, dirty_sysvals, viewport.offset.z,
++                     cmdbuf->state.gfx.vp_offset_z_unbiased);
++   }
++#endif
+ 
+    if (dyn_gfx_state_dirty(cmdbuf, INPUT_ATTACHMENT_MAP))
+       prepare_iam_sysvals(cmdbuf, dirty_sysvals);
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index b83e450..0609071 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -569,7 +569,8 @@ panvk_per_arch(get_physical_device_features)(
+       /* VK_EXT_depth_bias_control */
+       .depthBiasControl = true,
+       .leastRepresentableValueForceUnormRepresentation = false,
+-      .floatRepresentation = false,
++      .floatRepresentation =
++         PAN_ARCH >= 12 && debug_get_bool_option("VEGAVK_FLOAT_DEPTH_BIAS", true),
+       .depthBiasExact = true,
+ 
+       /* VK_EXT_depth_clamp_control */
+-- 
+2.47.3
+

@@ -1,0 +1,77 @@
+From 60ef384820004d9aa7c4a1df73c0db1032f67867 Mon Sep 17 00:00:00 2001
+From: VegaVK build <vegavk@local>
+Date: Wed, 23 Dec 2026 22:08:33 -0600
+Subject: [PATCH 7/8] panvk: chunk large direct non-GS tess draws into
+ 256-patch slices
+
+---
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c | 46 ++++++++++++++++++++-
+ 1 file changed, 45 insertions(+), 1 deletion(-)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index 7c62e08..5d92f60 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -4394,7 +4394,7 @@ emu_prepare(struct panvk_cmd_buffer *cmdbuf, const struct panvk_shader *shader,
+  * Transform feedback captures from the last stage, as in gs_draw.
+  */
+ static void
+-tess_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw, uint32_t index)
++tess_draw_one(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw, uint32_t index)
+ {
+    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+    const struct vk_dynamic_graphics_state *dyn = &cmdbuf->vk.dynamic_graphics_state;
+@@ -4928,6 +4928,50 @@ tess_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw, u
+    gfx_state_set_dirty(cmdbuf, FS);
+ }
+ 
++/* Split large direct non-GS tessellated draws into 256-patch chunks so the
++ * tessellator heap (panlib_tess_prefix_sum) and per-chunk index cap never
++ * drop or truncate patches even at high tessellation factors (e.g. 4096
++ * patches at level 16 = 6.29M indices). */
++#define PANVK_TESS_CHUNK_PATCHES 256u
++
++static void
++tess_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw, uint32_t index)
++{
++   const bool indexed = draw->index.index_size != 0;
++   const bool indirect = draw->indirect.buffer_dev_addr != 0;
++   const uint32_t pcp = MAX2(cmdbuf->vk.dynamic_graphics_state.ts.patch_control_points, 1);
++   const uint32_t ppi = indirect ? 0 : draw->vertex.count / pcp;
++   const struct panvk_shader_variant *fs = panvk_shader_only_variant(get_draw_fs(cmdbuf));
++
++   const bool can_chunk =
++      !indirect && !cmdbuf->state.gfx.gs.app_shader &&
++      draw->instance.count == 1 && ppi > PANVK_TESS_CHUNK_PATCHES &&
++      !(fs && fs->info.fs.reads_primitive_id) &&
++      !cmdbuf->state.gfx.xfb.active &&
++      cmdbuf->state.gfx.occlusion_query.mode == MALI_OCCLUSION_MODE_DISABLED &&
++      !cmdbuf->state.gfx.prims_generated_query.ptr &&
++      !cmdbuf->state.gfx.stats.active &&
++      !cmdbuf->state.cond_render.enabled &&
++      !cmdbuf->state.cond_render.inherited;
++
++   if (!can_chunk) {
++      tess_draw_one(cmdbuf, draw, index);
++      return;
++   }
++
++   for (uint32_t p0 = 0; p0 < ppi; p0 += PANVK_TESS_CHUNK_PATCHES) {
++      const uint32_t chunk_p = MIN2(PANVK_TESS_CHUNK_PATCHES, ppi - p0);
++      struct panvk_draw_info sub = *draw;
++      sub.vertex.count = chunk_p * pcp;
++      if (indexed)
++         sub.index.offset += p0 * pcp;
++      else
++         sub.vertex.base += (int32_t)(p0 * pcp);
++      gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
++      tess_draw_one(cmdbuf, &sub, index);
++   }
++}
++
+ static bool
+ tess_coalesce_dyn_matches(const struct panvk_cmd_buffer *cmdbuf)
+ {
+-- 
+2.47.3
+

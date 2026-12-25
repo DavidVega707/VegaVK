@@ -1,0 +1,56 @@
+From 78758ca3e855ba7f1a65d528a4b138563dc2ef85 Mon Sep 17 00:00:00 2001
+From: VegaVK build <vegavk@local>
+Date: Wed, 23 Dec 2026 16:11:34 -0600
+Subject: [PATCH 3/8] poly/nir: scalarize and align TCS global output stores
+
+---
+ src/poly/nir/poly_nir_lower_tess.c | 20 ++++++++++++++++----
+ 1 file changed, 16 insertions(+), 4 deletions(-)
+
+diff --git a/src/poly/nir/poly_nir_lower_tess.c b/src/poly/nir/poly_nir_lower_tess.c
+index c286924..3400fcc 100644
+--- a/src/poly/nir/poly_nir_lower_tess.c
++++ b/src/poly/nir/poly_nir_lower_tess.c
+@@ -90,6 +90,18 @@ tcs_load_input(nir_builder *b, nir_intrinsic_instr *intr)
+    return poly_load_per_vertex_input(b, intr, vertex);
+ }
+ 
++static void
++tcs_store_output(nir_builder *b, nir_def *val, nir_def *addr,
++                 unsigned write_mask)
++{
++   const unsigned comp_bytes = val->bit_size / 8;
++   u_foreach_bit(c, write_mask) {
++      nir_def *caddr = c ? nir_iadd_imm(b, addr, c * comp_bytes) : addr;
++      nir_store_global(b, nir_channel(b, val, c), caddr,
++                       .align_mul = comp_bytes, .write_mask = 0x1);
++   }
++}
++
+ static nir_def *
+ lower_tcs_impl(nir_builder *b, nir_intrinsic_instr *intr,
+                bool can_ignore_shader_out_barriers)
+@@ -175,16 +187,16 @@ lower_tcs_impl(nir_builder *b, nir_intrinsic_instr *intr,
+              nir_intrinsic_io_semantics(intr).location !=
+                 VARYING_SLOT_TESS_LEVEL_INNER);
+ 
+-      nir_store_global(b, intr->src[0].ssa,
++      tcs_store_output(b, intr->src[0].ssa,
+                        tcs_out_addr(b, intr, nir_undef(b, 1, 32)),
+-                       .write_mask = nir_intrinsic_write_mask(intr));
++                       nir_intrinsic_write_mask(intr));
+       return NIR_LOWER_INSTR_PROGRESS_REPLACE;
+    }
+ 
+    case nir_intrinsic_store_per_vertex_output: {
+-      nir_store_global(b, intr->src[0].ssa,
++      tcs_store_output(b, intr->src[0].ssa,
+                        tcs_out_addr(b, intr, intr->src[1].ssa),
+-                       .write_mask = nir_intrinsic_write_mask(intr));
++                       nir_intrinsic_write_mask(intr));
+       return NIR_LOWER_INSTR_PROGRESS_REPLACE;
+    }
+ 
+-- 
+2.47.3
+
