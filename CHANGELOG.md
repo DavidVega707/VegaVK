@@ -2,6 +2,20 @@
 
 All notable changes to **VegaVK** (`Mali-G720 MC7` / `MT6899` / `mali_kbase` r49).
 
+## `v1.3.0` — 2026-12-25
+
+Universal CSF (`PAN_ARCH` `v10–v14`) release, branched cleanly from `v1.2.7-exp-sparse8` (`2d35b79`). Verified on **POCO X7 Pro** (Mali-G720 MC7 / MT6899 / `mali_kbase` r49 / Android 17): FauxVkTest **`0` failures** (`116` pass, `1` unsupported `wsi.present_wait`), `254/254` `MEM_ALIAS` sparse TLS checks, `0` driver errors/faults, and **16 KiB** (`0x4000`) `PT_LOAD` alignment. See [`docs/v1.3.0_release_notes.md`](docs/v1.3.0_release_notes.md).
+
+- **`v1.3.0-stable`** ([`3efa8a4`](https://github.com/DavidVega707/mali-panvk/tree/v1.3.0-stable)) — recommended release (`PANVK_TLS_SPARSE=0`, `PANVK_WLS_DRAIN=0`).
+- **`v1.3.0-exp`** ([`838ba5c`](https://github.com/DavidVega707/mali-panvk/tree/v1.3.0-exp)) — adds Capa 3A Valhall C compiler optimizations and defaults `PANVK_TLS_SPARSE=1` (overridable to `0`).
+
+### Added / Changed
+- **Capa 1 — P0 stability fixes (`63d2c07`):** Mesa `26.3.3` backports (`nir_opt_non_uniform_access` for `get_ssbo_size`, `sample_id` clobber affinity for blend shaders in `bi_ra.c`, `DEFERRED_SYNC` / query & dispatch fixes), LOD bias/clamp (`pan_nir_lower_tex.c`), `0086`, and runtime-gated `PANVK_WLS_DRAIN` knob.
+- **Capa 2A — CPU/VRAM/CSF optimizations (`fa10e63`):** fast 64-bit `pending_loads` word check (`cs_builder.h`), `0028` (**fixes upstream bug:** enforces 64 KiB slice/array offset alignment for sparse images in `pan_layout.{c,h}` / `panvk_image.c`), `0029`, `0031`, `0047`, and `0082` (**`-150 MB`** BOTW open-world VRAM).
+- **Capa 2C — Opt-in `PANVK_TLS_SPARSE` (`3efa8a4`):** backs only physically present cores in device TLS via `KBASE_IOCTL_MEM_ALIAS` with `BASE_MEM_COHERENT_LOCAL`, automatic fallback (`sparse_broken`), and optional `PANVK_TLS_SHRINK_MS` idle shrink timer. Cuts TLS backing on `0x150055` (7 cores / 21 IDs) by **2/3** (**`-112 MiB`** in BOTW, **`-56 MiB`** in Eden; **`-150` to `-262 MiB`** combined real GPU memory savings in BOTW).
+- **Capa 3A — Valhall C compiler (`v1.3.0-exp`, `5f94df5`):** `nir_opt_copy_prop` + `nir_opt_constant_folding` after `nir_lower_explicit_io`, paired FAU constant pushing (`va_lower_constants.c`), `0032`/`0041` on `ra_live_slab`, `0033` (**fixes upstream memory leak:** `dag_create(memctx)` instead of `dag_create(ctx)` in `bi_pressure_schedule.c`), `0042`, and `malisx2` `1d3bd66e` (**`-27.8%`** shader compile time).
+- **Packaging:** 16 KiB (`0x4000`) ELF `PT_LOAD` alignment on both Adrenotools ZIPs (`minApi: 31`).
+
 ## `v1.2.7` — 2026-12-24
 
 Verified clean on **POCO X7 Pro** (Android 17, 35.7 °C): `0` compute hangs, `0` `scudo` warnings, `0` `exception 0xc3`, **FauxVkTest `90/90` & `5/5` steady scenes**.

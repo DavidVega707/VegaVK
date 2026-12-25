@@ -11,3 +11,4 @@ Patches are grouped chronologically by VegaVK release line. Full source branches
 | [`v1.2.6/`](v1.2.6/) | `v1.2.6` | `01`–`03`: `rc1` conservative MRT/CSF/IDVS, `exp-sparse`, `exp-va`. |
 | [`v1.2.7/`](v1.2.7/) | **`v1.2.7`** | `0001`–`0008`: full **`v1.2.7-rc12`** series on top of `v1.2.6-rc1`. |
 | [`v1.2.7/exp-sparse8/`](v1.2.7/exp-sparse8/) | **`v1.2.7-exp-sparse8`** | `0001`–`0002`: `EXT_depth_bias_control.floatRepresentation` + `rc12` parity delta. |
+| [`v1.3.0/`](v1.3.0/) | **`v1.3.0` / `v1.3.0-exp`** | `01`–`04`: Capa 1 P0 stability, Capa 2A CPU/VRAM/CSF (+ `0028` 64 KiB sparse fix), Capa 2C `PANVK_TLS_SPARSE`, Capa 3A C compiler (+ `0033` DAG leak fix). |
