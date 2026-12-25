@@ -1,0 +1,221 @@
+diff --git a/src/compiler/nir/nir_opt_non_uniform_access.c b/src/compiler/nir/nir_opt_non_uniform_access.c
+index df615aa..fc799c8 100644
+--- a/src/compiler/nir/nir_opt_non_uniform_access.c
++++ b/src/compiler/nir/nir_opt_non_uniform_access.c
+@@ -309,6 +309,8 @@ nir_opt_non_uniform_access_instr(nir_builder *b, nir_instr *instr, UNUSED void *
+             handle_src = 1;
+          return opt_non_uniform_access_intrin(intrin, handle_src);
+       }
++      if (intrin->intrinsic == nir_intrinsic_get_ssbo_size)
++         return opt_non_uniform_access_intrin(intrin, 0);
+       break;
+    }
+ 
+diff --git a/src/panfrost/compiler/bifrost/bi_ra.c b/src/panfrost/compiler/bifrost/bi_ra.c
+index 2edfc74..44dee82 100644
+--- a/src/panfrost/compiler/bifrost/bi_ra.c
++++ b/src/panfrost/compiler/bifrost/bi_ra.c
+@@ -522,10 +522,18 @@ bi_compute_liveness_ra(bi_context *ctx)
+ #define EVEN_BITS_MASK (0x5555555555555555ull)
+ 
+ static uint64_t
+-bi_make_affinity(uint64_t clobber, unsigned count, bool split_file)
++bi_make_affinity(uint64_t clobber, unsigned count, bool split_file,
++                 bool contains_blend, unsigned arch)
+ {
+    uint64_t clobbered = 0;
+ 
++   /* Blend shaders might read sample_id, but unlike cumulative_coverage, it's
++    * not explicitly preloaded by BLEND.
++    * Add it to the clobber set to ensure it's not written to before being read
++    * in the blend shader, even by multi register writes. */
++   if (contains_blend)
++      clobber |= BITFIELD64_BIT(bi_preload_reg(BI_PRELOAD_SAMPLE_ID, arch));
++
+    for (unsigned i = 0; i < count; ++i)
+       clobbered |= (clobber >> i);
+ 
+@@ -550,7 +558,7 @@ bi_make_affinity(uint64_t clobber, unsigned count, bool split_file)
+ static void
+ bi_mark_interference(bi_block *block, struct lcra_state *l, uint8_t *live,
+                      uint64_t preload_live, unsigned node_count, bool is_blend,
+-                     bool split_file, unsigned arch)
++                     bool contains_blend, bool split_file, unsigned arch)
+ {
+    bool aligned_sr = arch >= 9;
+    bi_foreach_instr_in_block_rev(block, ins) {
+@@ -568,8 +576,9 @@ bi_mark_interference(bi_block *block, struct lcra_state *l, uint8_t *live,
+           * offset, so we shift right. */
+          unsigned count = bi_count_write_registers(ins, d);
+          unsigned offset = ins->dest[d].offset;
+-         uint64_t affinity =
+-            bi_make_affinity(preload_live, count, split_file) >> offset;
++         uint64_t affinity = bi_make_affinity(preload_live, count, split_file,
++                                              contains_blend, arch) >>
++                             offset;
+          /* Valhall needs >= 64-bit staging writes to be pair-aligned */
+          if (aligned_sr && (count >= 2 || offset))
+             affinity &= EVEN_BITS_MASK;
+@@ -684,7 +693,8 @@ bi_mark_interference(bi_block *block, struct lcra_state *l, uint8_t *live,
+ }
+ 
+ static void
+-bi_compute_interference(bi_context *ctx, struct lcra_state *l, bool full_regs)
++bi_compute_interference(bi_context *ctx, struct lcra_state *l, bool full_regs,
++                        bool contains_blend)
+ {
+    bi_compute_liveness_ra(ctx);
+    bi_postra_liveness(ctx);
+@@ -695,7 +705,8 @@ bi_compute_interference(bi_context *ctx, struct lcra_state *l, bool full_regs)
+          memcpy(live, blk->live_out, ctx->ssa_alloc);
+ 
+       bi_mark_interference(blk, l, live, blk->reg_live_out, ctx->ssa_alloc,
+-                           ctx->inputs->is_blend, !full_regs, ctx->arch);
++                           ctx->inputs->is_blend, contains_blend, !full_regs,
++                           ctx->arch);
+    }
+    free(live);
+ }
+@@ -718,6 +729,8 @@ bi_allocate_registers(bi_context *ctx, bool *success, bool full_regs)
+    if (bifrost_debug & BIFROST_DBG_SPILL && !ctx->inputs->is_blend && (bifrost_debug & BIFROST_DBG_NOSSARA))
+       default_affinity &= BITFIELD64_MASK(48) << 8;
+ 
++   bool contains_blend = false;
++
+    bi_foreach_instr_global(ctx, ins) {
+       bi_foreach_dest(ins, d)
+          l->affinity[ins->dest[d].value] = default_affinity;
+@@ -725,6 +738,7 @@ bi_allocate_registers(bi_context *ctx, bool *success, bool full_regs)
+       /* Blend shaders expect the src colour to be in blend_src0_c0
+        * through c3 */
+       if (ins->op == BI_OPCODE_BLEND && !ctx->inputs->is_blend) {
++         contains_blend = true;
+          assert(bi_is_ssa(ins->src[0]));
+          l->solutions[ins->src[0].value] =
+             bi_preload_reg(BI_PRELOAD_BLEND_SRC0_C0, ctx->arch);
+@@ -762,7 +776,7 @@ bi_allocate_registers(bi_context *ctx, bool *success, bool full_regs)
+       }
+    }
+ 
+-   bi_compute_interference(ctx, l, full_regs);
++   bi_compute_interference(ctx, l, full_regs, contains_blend);
+ 
+    /* Coalesce register moves if we're allowed. We need to be careful due
+     * to the restricted affinity induced by the blend shader ABI.
+diff --git a/src/panfrost/compiler/bifrost/bifrost_nir.c b/src/panfrost/compiler/bifrost/bifrost_nir.c
+index 0baff94..fdeddbe 100644
+--- a/src/panfrost/compiler/bifrost/bifrost_nir.c
++++ b/src/panfrost/compiler/bifrost/bifrost_nir.c
+@@ -695,6 +695,22 @@ valhall_can_merge_workgroups(nir_shader *nir)
+    if (nir->info.shared_size != 0)
+       return false;
+ 
++   /* shared_size is still 0 before the shared variables got their addresses,
++    * and a shader can use shared memory without a barrier. */
++   nir_foreach_variable_with_modes(var, nir, nir_var_mem_shared)
++      return false;
++
++   if (nir->info.stage == MESA_SHADER_COMPUTE) {
++      /* Will be lowered to code that uses load_subgroup_invocation. */
++      if (nir->info.cs.has_cooperative_matrix)
++         return false;
++   }
++
++   /* Texture instructions with implicit derivatives compare the four threads
++    * of a quad. It is not known if merging keeps a quad together. */
++   if (nir->info.derivative_group != DERIVATIVE_GROUP_NONE)
++      return false;
++
+    nir_foreach_function_impl(impl, nir) {
+       nir_foreach_block(block, impl) {
+          nir_foreach_instr(instr, block) {
+@@ -727,6 +743,14 @@ valhall_can_merge_workgroups(nir_shader *nir)
+              * subgroup threads. */
+             if (intrin->intrinsic == nir_intrinsic_load_subgroup_invocation)
+                return false;
++
++            /* The masks are made from load_subgroup_invocation later. */
++            if (intrin->intrinsic == nir_intrinsic_load_subgroup_eq_mask ||
++                intrin->intrinsic == nir_intrinsic_load_subgroup_ge_mask ||
++                intrin->intrinsic == nir_intrinsic_load_subgroup_gt_mask ||
++                intrin->intrinsic == nir_intrinsic_load_subgroup_le_mask ||
++                intrin->intrinsic == nir_intrinsic_load_subgroup_lt_mask)
++               return false;
+          }
+       }
+    }
+diff --git a/src/panfrost/compiler/pan_nir_lower_tex.c b/src/panfrost/compiler/pan_nir_lower_tex.c
+index a688e78..d4972b6 100644
+--- a/src/panfrost/compiler/pan_nir_lower_tex.c
++++ b/src/panfrost/compiler/pan_nir_lower_tex.c
+@@ -772,8 +772,8 @@ build_va_gradient_desc(nir_builder *b, nir_def *tex_h,
+       .wide_indices = tex_h->num_components > 1,
+       .derivative_enable = true,
+       .force_delta_enable = false,
+-      .lod_clamp_disable = true,
+-      .lod_bias_disable = true,
++      .lod_clamp_disable = false,
++      .lod_bias_disable = false,
+    };
+ 
+    nir_def *sr[6] = {};
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_dispatch.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_dispatch.c
+index 2f6bcad..d806ac2 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_dispatch.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_dispatch.c
+@@ -31,6 +31,8 @@
+ #include "pan_props.h"
+ #include "pan_shader.h"
+ 
++#include "util/u_debug.h"
++
+ #include <vulkan/vulkan_core.h>
+ 
+ void panvk_per_arch(cmd_signal_barrier)(
+@@ -425,6 +427,21 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
+ 
+    struct cs_builder *b = panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_COMPUTE);
+ 
++   /* Workaround: WLS dispatches must not overlap with any prior dispatch on
++    * some Valhall GPUs (causes TRANSLATION_FAULT if hardware WLS instance
++    * state is corrupted). Disabled by default on Mali-G720 because draining
++    * all iteration scoreboards regresses compute performance; opt in via
++    * PANVK_WLS_DRAIN=1. */
++   if (cs->info.wls_size) {
++      static int wls_drain = -1;
++      if (unlikely(wls_drain < 0))
++         wls_drain = debug_get_bool_option("PANVK_WLS_DRAIN", false) ? 1 : 0;
++      if (unlikely(wls_drain)) {
++         struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
++         cs_wait_slots(b, dev->csf.sb.all_iters_mask);
++      }
++   }
++
+    /* Copy the global TLS pointer and size to the per-job TSD. */
+    if (cs->info.tls_size) {
+       cs_move64_to(b, cs_scratch_reg64(b, 0), cmdbuf->state.tls.desc.gpu);
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_query.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_query.c
+index 0468d67..16e3967 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_query.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_query.c
+@@ -639,7 +639,7 @@ panvk_copy_timestamp_query_results(struct panvk_cmd_buffer *cmd,
+    deps.dst[PANVK_SUBQUEUE_COMPUTE].wait_subqueue_mask =
+       BITFIELD_MASK(PANVK_SUBQUEUE_COUNT) & ~BITFIELD_BIT(PANVK_SUBQUEUE_COMPUTE);
+    u_foreach_bit(i, deps.dst[PANVK_SUBQUEUE_COMPUTE].wait_subqueue_mask)
+-      deps.src[i].wait_sb_mask = SB_MASK(LS);
++      deps.src[i].wait_sb_mask = SB_MASK(LS) | SB_MASK(DEFERRED_SYNC);
+    panvk_per_arch(emit_barrier)(cmd, deps);
+ 
+    /* Step 2: Copy from the intermediate into the application buffer. */
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index 79ea25b..31144b8 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -338,6 +338,7 @@ mark_all_access_non_uniform(nir_builder *b, nir_instr *instr, void *data)
+       case nir_intrinsic_store_ssbo:
+       case nir_intrinsic_ssbo_atomic:
+       case nir_intrinsic_ssbo_atomic_swap:
++      case nir_intrinsic_get_ssbo_size:
+       case nir_intrinsic_image_load:
+       case nir_intrinsic_image_sparse_load:
+       case nir_intrinsic_image_store:

@@ -1,0 +1,336 @@
+diff --git a/src/panfrost/genxml/cs_builder.h b/src/panfrost/genxml/cs_builder.h
+--- a/src/panfrost/genxml/cs_builder.h
++++ b/src/panfrost/genxml/cs_builder.h
+@@ -966,13 +966,18 @@
+    unsigned count = util_last_bit(mask);
+    unsigned reg = cs_to_reg_tuple(to, count);
+ 
+-   for (unsigned i = reg; i < reg + count; i++) {
+-      if ((mask & BITFIELD_BIT(i - reg)) &&
+-          BITSET_TEST(ls_tracker->pending_loads, i)) {
+-         cs_wait_slots(b, BITFIELD_BIT(b->conf.ls_sb_slot));
+-         break;
+-      }
+-   }
++   /* This runs for every register an instruction reads or writes. The mask has
++    * 16 bits, so it touches two words at most. */
++   STATIC_ASSERT(BITSET_WORDBITS == 32);
++   const unsigned word = BITSET_BITWORD(reg);
++   uint64_t pending = ls_tracker->pending_loads[word];
++
++   if (word + 1 < ARRAY_SIZE(ls_tracker->pending_loads))
++      pending |= (uint64_t)ls_tracker->pending_loads[word + 1]
++                 << BITSET_WORDBITS;
++
++   if (unlikely((pending >> (reg % BITSET_WORDBITS)) & mask))
++      cs_wait_slots(b, BITFIELD_BIT(b->conf.ls_sb_slot));
+ }
+ 
+ static inline void
+diff --git a/src/panfrost/lib/pan_layout.c b/src/panfrost/lib/pan_layout.c
+--- a/src/panfrost/lib/pan_layout.c
++++ b/src/panfrost/lib/pan_layout.c
+@@ -122,11 +122,14 @@
+    for (unsigned l = 0; l < props->nr_slices; ++l) {
+       struct pan_image_slice_layout *slayout = &layout->slices[l];
+ 
++      slayout->used_B = 0;
++
+       if (!mod_handler->init_slice_layout(props, plane_idx, mip_extent_px,
+                                           &layout_constraints, slayout))
+          return false;
+ 
+-      layout_constraints.offset_B += slayout->size_B;
++      layout_constraints.offset_B +=
++         slayout->used_B ? slayout->used_B : slayout->size_B;
+ 
+       /* Add a CRC buffer at level 0 if necessary */
+       if (l == 0 && props->crc) {
+diff --git a/src/panfrost/lib/pan_layout.h b/src/panfrost/lib/pan_layout.h
+--- a/src/panfrost/lib/pan_layout.h
++++ b/src/panfrost/lib/pan_layout.h
+@@ -74,6 +74,10 @@
+    /* Size of the MIP level in bytes. */
+    uint64_t size_B;
+ 
++   /* If not zero, only this many bytes of the level are ever used, and the
++    * next one can start there.  Texture descriptors still need size_B. */
++   uint64_t used_B;
++
+    /* Some properties have a different meaning depending on the modifier.
+     * Those are placed in different structs under a union. */
+    union {
+@@ -108,6 +112,8 @@
+    unsigned nr_slices;
+    unsigned array_size;
+    bool crc;
++   /* Sparse images require 64 KiB aligned slice/array offsets. */
++   bool sparse;
+ };
+ 
+ struct pan_image_layout {
+diff --git a/src/panfrost/lib/pan_mod.c b/src/panfrost/lib/pan_mod.c
+--- a/src/panfrost/lib/pan_mod.c
++++ b/src/panfrost/lib/pan_mod.c
+@@ -242,6 +242,27 @@
+       if (iprops->extent_px.width < tile_extent_px.width / 2 ||
+           iprops->extent_px.height < tile_extent_px.height / 2)
+          return PAN_MOD_NOT_OPTIMAL;
++
++      /* Every mip level takes whole tiles, 68 KiB for 32-bit formats. The
++       * small levels of a mip chain can need more than the rest, so leave
++       * them to the mode without tiles if this wastes more than a tenth. */
++      if (iprops->nr_slices > 1) {
++         uint64_t tiled_px = 0, plain_px = 0;
++
++         for (unsigned l = 0; l < iprops->nr_slices; l++) {
++            const uint64_t w = u_minify(iprops->extent_px.width, l);
++            const uint64_t h = u_minify(iprops->extent_px.height, l);
++            const uint64_t d = u_minify(iprops->extent_px.depth, l);
++
++            tiled_px += ALIGN_POT(w, tile_extent_px.width) *
++                        ALIGN_POT(h, tile_extent_px.height) * d;
++            plain_px += ALIGN_POT(w, superblock_extent_px.width) *
++                        ALIGN_POT(h, superblock_extent_px.height) * d;
++         }
++
++         if (tiled_px > plain_px + plain_px / 10)
++            return PAN_MOD_NOT_OPTIMAL;
++      }
+    } else {
+       /* For images thinner than a superblock, fall through to U-interleaved. */
+       if (iprops->extent_px.width < superblock_extent_px.width ||
+@@ -714,6 +735,28 @@
+ 
+    slayout->offset_B = layout_constraints ? layout_constraints->offset_B : 0;
+    slayout->size_B = mip_extent_tiles.depth * surf_stride_B;
++
++   /* A level that fits in one tile only uses the start of it: the tile is
++    * made of 16x16 blocks stored row by row.  Let the next level start after
++    * the last block in use.  Otherwise every small level of a mip chain takes
++    * 64 KiB. */
++   if (!use_explicit_layout && !props->sparse && mip_extent_tiles.width == 1 &&
++       mip_extent_tiles.height == 1 && mip_extent_tiles.depth == 1 &&
++       props->nr_samples <= 1) {
++      const unsigned blocks_per_row = tile_extent_el.width / 16;
++      const unsigned blocks_x = DIV_ROUND_UP(
++         DIV_ROUND_UP(mip_extent_px.width,
++                      util_format_get_blockwidth(props->format)), 16);
++      const unsigned blocks_y = DIV_ROUND_UP(
++         DIV_ROUND_UP(mip_extent_px.height,
++                      util_format_get_blockheight(props->format)), 16);
++      const unsigned block_size_B =
++         16 * 16 * util_format_get_blocksize(props->format);
++
++      slayout->used_B =
++         ((blocks_y - 1) * blocks_per_row + blocks_x) * (uint64_t)block_size_B;
++      assert(slayout->used_B <= tile_size_B);
++   }
+    slayout->tiled_or_linear.row_stride_B = row_stride_B;
+    slayout->tiled_or_linear.surface_stride_B = surf_stride_B;
+ 
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -420,10 +420,14 @@
+    return VK_SUCCESS;
+ }
+ 
+-/* Only valid to call after prepare_vi() */
++/* Whether the VS driver set (vertex attributes and buffers, dynamic buffers)
++ * has to be written again. Only valid to call after prepare_vi() */
+ static bool
+-vs_desc_dirty(struct panvk_cmd_buffer *cmdbuf)
++vs_driver_set_dirty(struct panvk_cmd_buffer *cmdbuf)
+ {
++   const struct panvk_shader_desc_info *vs_desc_info =
++      &cmdbuf->state.gfx.vs.shader->desc_info;
++
+    /* If any of the attributes change on base instance and the base instance
+     * has changed, we need to re-emit regardless of what API state is dirty.
+     * prepare_draw() ensures that BASE_INSTANCE is always dirty for indirect
+@@ -437,6 +441,15 @@
+           dyn_gfx_state_dirty(cmdbuf, VI_BINDINGS_VALID) ||
+           dyn_gfx_state_dirty(cmdbuf, VI_BINDING_STRIDES) ||
+           gfx_state_dirty(cmdbuf, VB) || gfx_state_dirty(cmdbuf, VS) ||
++          (vs_desc_info->dyn_bufs.count &&
++           gfx_state_dirty(cmdbuf, DESC_STATE));
++}
++
++/* Only valid to call after prepare_vi() */
++static bool
++vs_desc_dirty(struct panvk_cmd_buffer *cmdbuf)
++{
++   return vs_driver_set_dirty(cmdbuf) ||
+           gfx_state_dirty(cmdbuf, DESC_STATE);
+ }
+ 
+@@ -449,6 +462,11 @@
+    if (!vs_desc_dirty(cmdbuf))
+       return VK_SUCCESS;
+ 
++   /* Games bind descriptor sets much more often than vertex buffers. Keep the
++    * driver set then, only the resource table that points to the sets changes.
++    */
++   const bool new_driver_set = vs_driver_set_dirty(cmdbuf);
++
+    cmdbuf->state.gfx.vs.desc_repeat_count = 0;
+    if (draw->indirect.buffer_dev_addr) {
+       /* BASE_INSTANCE is always dirty for indirect draws so it's safe to look
+@@ -462,7 +480,12 @@
+    const uint32_t repeat_count =
+       MAX2(cmdbuf->state.gfx.vs.desc_repeat_count, 1);
+ 
+-   VkResult result = prepare_vs_driver_set(cmdbuf, repeat_count);
++   /* More than one copy means that BASE_INSTANCE is dirty. */
++   assert(new_driver_set || repeat_count == 1);
++
++   VkResult result = VK_SUCCESS;
++   if (new_driver_set)
++      result = prepare_vs_driver_set(cmdbuf, repeat_count);
+    if (result != VK_SUCCESS)
+       return result;
+ 
+@@ -599,11 +622,23 @@
+    return VK_SUCCESS;
+ }
+ 
++/* Whether the FS driver set (varyings, dynamic buffers) has to be written
++ * again.
++ */
++static bool
++fs_driver_set_dirty(struct panvk_cmd_buffer *cmdbuf)
++{
++   const struct panvk_shader *fs = get_draw_fs(cmdbuf);
++
++   return fs_user_dirty(cmdbuf) || gfx_state_dirty(cmdbuf, VS) ||
++          (fs && fs->desc_info.dyn_bufs.count &&
++           gfx_state_dirty(cmdbuf, DESC_STATE));
++}
++
+ static bool
+ fs_desc_dirty(struct panvk_cmd_buffer *cmdbuf)
+ {
+-   return fs_user_dirty(cmdbuf) ||
+-          gfx_state_dirty(cmdbuf, VS) ||
++   return fs_driver_set_dirty(cmdbuf) ||
+           gfx_state_dirty(cmdbuf, DESC_STATE);
+ }
+ 
+@@ -624,7 +659,9 @@
+    const struct panvk_descriptor_state *desc_state =
+       &cmdbuf->state.gfx.desc_state;
+ 
+-   VkResult result = prepare_fs_driver_set(cmdbuf, fs);
++   VkResult result = VK_SUCCESS;
++   if (fs_driver_set_dirty(cmdbuf))
++      result = prepare_fs_driver_set(cmdbuf, fs);
+    if (result != VK_SUCCESS)
+       return result;
+ 
+@@ -6272,37 +6309,48 @@
+                               MAX_LAYERS_PER_TILER_DESC);
+    }
+ 
+-   /* Update the Tiler OOM context */
+-   setup_tiler_oom_ctx(cmdbuf, fbd_tag);
+-
+-   /* Enable the oom handler before waiting for the vertex/tiler work.
+-    * At this point, the tiler oom context has been set up with the correct
+-    * state for this renderpass, so it's safe to enable. */
++   /* A pass without tiling, such as one that only clears, cannot run out of
++    * tiler memory, so it needs neither the OOM context nor the handler. The
++    * handler is only on around the wait below, so it is off here, and the next
++    * pass with tiling writes its own context before it switches it on. */
+    struct cs_index addr_reg = cs_scratch_reg64(b, 0);
+    struct cs_index length_reg = cs_scratch_reg32(b, 2);
+-   uint32_t handler_idx = get_tiler_oom_handler_idx(has_zs_ext, rt_count);
+-   uint64_t handler_addr = dev->tiler_oom.handlers_bo->addr.dev +
+-                           handler_idx * dev->tiler_oom.handler_stride;
+-   cs_move64_to(b, addr_reg, handler_addr);
+-   cs_move32_to(b, length_reg, dev->tiler_oom.handler_stride);
+-   cs_set_exception_handler(b, MALI_CS_EXCEPTION_TYPE_TILER_OOM, addr_reg,
+-                            length_reg);
+ 
+-   /* Wait for the tiling to be done before submitting the fragment job. */
++   if (needs_tiling) {
++      /* Update the Tiler OOM context */
++      setup_tiler_oom_ctx(cmdbuf, fbd_tag);
++
++      /* Enable the oom handler before waiting for the vertex/tiler work.
++       * At this point, the tiler oom context has been set up with the correct
++       * state for this renderpass, so it's safe to enable. */
++      uint32_t handler_idx = get_tiler_oom_handler_idx(has_zs_ext, rt_count);
++      uint64_t handler_addr = dev->tiler_oom.handlers_bo->addr.dev +
++                              handler_idx * dev->tiler_oom.handler_stride;
++      cs_move64_to(b, addr_reg, handler_addr);
++      cs_move32_to(b, length_reg, dev->tiler_oom.handler_stride);
++      cs_set_exception_handler(b, MALI_CS_EXCEPTION_TYPE_TILER_OOM, addr_reg,
++                               length_reg);
++   }
++
++   /* Wait for the tiling to be done before submitting the fragment job. Also
++    * without tiling: add_execution_dependency() leaves out waits for the
++    * vertex/tiler subqueue because this one is always there. */
+    wait_finish_tiling(cmdbuf);
+ 
+-   /* Disable the oom handler once the vertex/tiler work has finished.
+-    * We need to disable the handler at this point as the vertex/tiler subqueue
+-    * might continue on to the next renderpass and hit an out-of-memory
+-    * exception prior to the fragment subqueue setting up the tiler oom context
+-    * for the next renderpass.
+-    * By disabling the handler here, any exception will be left pending until a
+-    * new hander is registered, at which point the correct state has been set
+-    * up. */
+-   cs_move64_to(b, addr_reg, 0);
+-   cs_move32_to(b, length_reg, 0);
+-   cs_set_exception_handler(b, MALI_CS_EXCEPTION_TYPE_TILER_OOM, addr_reg,
+-                            length_reg);
++   if (needs_tiling) {
++      /* Disable the oom handler once the vertex/tiler work has finished.
++       * We need to disable the handler at this point as the vertex/tiler
++       * subqueue might continue on to the next renderpass and hit an
++       * out-of-memory exception prior to the fragment subqueue setting up the
++       * tiler oom context for the next renderpass.
++       * By disabling the handler here, any exception will be left pending
++       * until a new hander is registered, at which point the correct state has
++       * been set up. */
++      cs_move64_to(b, addr_reg, 0);
++      cs_move32_to(b, length_reg, 0);
++      cs_set_exception_handler(b, MALI_CS_EXCEPTION_TYPE_TILER_OOM, addr_reg,
++                               length_reg);
++   }
+ 
+    /* Applications tend to forget to describe subpass dependencies, especially
+     * when it comes to write -> read dependencies on attachments. The
+@@ -6311,6 +6359,7 @@
+     * v13+. We don't do that in panvk, but we provide a debug flag to help
+     * identify those issues. */
+    if (PANVK_DEBUG(IMPLICIT_OTHERS_INV)) {
++      cs_move32_to(b, length_reg, 0);
+       cs_flush_caches(b, MALI_CS_FLUSH_MODE_NONE, MALI_CS_FLUSH_MODE_NONE,
+                       MALI_CS_OTHER_FLUSH_MODE_INVALIDATE, length_reg,
+                       cs_defer(0x0, SB_ID(IMM_FLUSH)));
+diff --git a/src/panfrost/vulkan/panvk_image.c b/src/panfrost/vulkan/panvk_image.c
+--- a/src/panfrost/vulkan/panvk_image.c
++++ b/src/panfrost/vulkan/panvk_image.c
+@@ -268,6 +268,9 @@
+       .array_size = image->vk.array_layers,
+       .nr_samples = image->vk.samples,
+       .nr_slices = image->vk.mip_levels,
++      .sparse = (image->vk.create_flags &
++                 (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
++                  VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT)) != 0,
+    };
+ 
+    for (uint8_t plane = 0; plane < image->plane_count; plane++) {
+@@ -405,6 +408,9 @@
+       .nr_samples = image->samples,
+       .nr_slices = image->mip_levels,
+       .crc = plane == 0 && has_crc,
++      .sparse = (image->create_flags &
++                 (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
++                  VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT)) != 0,
+    };
+ }
+ 

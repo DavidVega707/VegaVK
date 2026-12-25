@@ -1,0 +1,374 @@
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+index fc5cb3d..c7dc608 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -2881,6 +2881,95 @@ pan_kmod_kbase_unmap_repeated(struct pan_kmod_bo *bo, uint64_t va, unsigned coun
+    munmap((void *)(uintptr_t)va, bo->size * kbase_repeat_count(bo->size, count));
+ }
+ 
++uint64_t
++pan_kmod_kbase_bo_alias_cores(struct pan_kmod_bo *bo, uint64_t present_mask,
++                              unsigned core_id_range, uint64_t per_core_bytes,
++                              int *out_errno)
++{
++   if (out_errno)
++      *out_errno = 0;
++
++   if (!bo || !bo->dev || !pan_kmod_kbase_is_csf(bo->dev)) {
++      if (out_errno)
++         *out_errno = ENOTSUP;
++      return 0;
++   }
++
++   struct kbase_kmod_bo *kbo = container_of(bo, struct kbase_kmod_bo, base);
++   const long page_sz = sysconf(_SC_PAGESIZE);
++   const uint64_t page = page_sz > 0 ? (uint64_t)page_sz : 4096;
++   const unsigned cores = util_bitcount64(present_mask);
++
++   if (kbo->exec || !cores || cores >= core_id_range || core_id_range > 64 ||
++       !per_core_bytes || (per_core_bytes % page) != 0 ||
++       cores > bo->size / per_core_bytes ||
++       core_id_range > UINT64_MAX / per_core_bytes) {
++      if (out_errno)
++         *out_errno = EINVAL;
++      return 0;
++   }
++
++   const uint64_t stride = per_core_bytes / page;
++   const uint64_t span = per_core_bytes * core_id_range;
++   struct kbase_mem_aliasing_info ai[64];
++   unsigned idx = 0;
++
++   for (unsigned c = 0; c < core_id_range; c++) {
++      const bool present = (present_mask >> c) & 1ull;
++      ai[c] = (struct kbase_mem_aliasing_info){
++         .handle = kbo->gpu_va,
++         .offset = present ? (uint64_t)idx * stride : 0,
++         .length = stride,
++      };
++      if (present)
++         idx++;
++   }
++
++   /* COHERENT_LOCAL matches the backing BO (without BASEP_MEM_GROUP_ID_SHIFT). */
++   union kbase_ioctl_mem_alias req = {
++      .in = {
++         .flags = BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR |
++                  BASE_MEM_PROT_CPU_RD | BASE_MEM_COHERENT_LOCAL,
++         .stride = stride,
++         .nents = core_id_range,
++         .aliasing_info = (uint64_t)(uintptr_t)ai,
++      },
++   };
++   if (pan_kmod_ioctl(bo->dev->fd, KBASE_IOCTL_MEM_ALIAS, &req)) {
++      const int err = errno;
++      if (out_errno)
++         *out_errno = err;
++      mesa_logw("panvk: device TLS: KBASE_IOCTL_MEM_ALIAS failed (%s), using a full BO",
++                strerror(err));
++      return 0;
++   }
++
++   if (req.out.va_pages != stride * core_id_range) {
++      struct kbase_ioctl_mem_free free_req = {.gpu_addr = req.out.gpu_va};
++      pan_kmod_ioctl(bo->dev->fd, KBASE_IOCTL_MEM_FREE, &free_req);
++      if (out_errno)
++         *out_errno = EINVAL;
++      mesa_logw("panvk: device TLS: alias va_pages mismatch (%" PRIu64 " != %" PRIu64 ")",
++                (uint64_t)req.out.va_pages, stride * core_id_range);
++      return 0;
++   }
++
++   void *ptr = mmap(NULL, span, PROT_READ, MAP_SHARED, bo->dev->fd,
++                    (off_t)req.out.gpu_va);
++   if (ptr == MAP_FAILED) {
++      const int err = errno;
++      if (out_errno)
++         *out_errno = err;
++      mesa_logw("panvk: device TLS: alias mmap failed (%s), using a full BO",
++                strerror(err));
++      struct kbase_ioctl_mem_free free_req = {.gpu_addr = req.out.gpu_va};
++      pan_kmod_ioctl(bo->dev->fd, KBASE_IOCTL_MEM_FREE, &free_req);
++      return 0;
++   }
++
++   return (uint64_t)(uintptr_t)ptr;
++}
++
+ /* ---- CSF -------------------------------------------------------------------------------------
+  *
+  * Valhall 2nd gen and later have no job manager: work is a command stream that the GPU's
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.h b/src/panfrost/lib/kmod/kbase_kmod.h
+index 38cb0c9..dce9913 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.h
++++ b/src/panfrost/lib/kmod/kbase_kmod.h
+@@ -125,6 +125,12 @@ bool pan_kmod_kbase_sync_csf_wait_seq(const uint32_t *handles, unsigned count, c
+  * both its GPU and CPU address (CPU read-only). 0 on failure. */
+ uint64_t pan_kmod_kbase_bo_map_repeated(struct pan_kmod_bo *bo, unsigned count, uint64_t align);
+ void pan_kmod_kbase_unmap_repeated(struct pan_kmod_bo *bo, uint64_t va, unsigned count);
++/* Creates a SAME_VA MEM_ALIAS spanning core_id_range slots of per_core_bytes each:
++ * present cores map to consecutive slabs inside bo, absent cores alias slab 0.
++ * Returns alias VA (also GPU VA), or 0 on failure (errno stored in *out_errno). */
++uint64_t pan_kmod_kbase_bo_alias_cores(struct pan_kmod_bo *bo, uint64_t present_mask,
++                                       unsigned core_id_range, uint64_t per_core_bytes,
++                                       int *out_errno);
+ void pan_kmod_kbase_bo_set_tag(struct pan_kmod_bo *bo, const char *tag);
+ 
+ /* ---- CSF (Valhall 2nd gen and later: command stream frontend, kbase UAPI 1.x) -------------- */
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
+index a9a8d78..73c726b 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
+@@ -36,12 +36,119 @@
+ #include "pan_props.h"
+ #include "pan_samples.h"
+ 
++#include <errno.h>
++#include <inttypes.h>
++#include <stdlib.h>
++#include <unistd.h>
++#ifdef __ANDROID__
++#include <sys/system_properties.h>
++#endif
++
++#include "kmod/kbase_kmod.h"
+ #include "util/bitscan.h"
++#include "util/os_time.h"
+ #include "poly/geometry.h"
+ #include "vk_descriptor_update_template.h"
+ #include "vk_format.h"
+ #include "vk_synchronization.h"
+ 
++static uint64_t
++dev_tls_num_knob(const char *env_name, const char *prop_name, uint64_t def)
++{
++   const char *env = getenv(env_name);
++   if (env && env[0]) {
++      char *end = NULL;
++      unsigned long long val = strtoull(env, &end, 0);
++      if (end != env)
++         return val;
++   }
++#ifdef __ANDROID__
++   char prop[PROP_VALUE_MAX] = {0};
++   if (__system_property_get(prop_name, prop) > 0 && prop[0]) {
++      char *end = NULL;
++      unsigned long long val = strtoull(prop, &end, 0);
++      if (end != prop)
++         return val;
++   }
++#endif
++   return def;
++}
++
++static bool
++dev_tls_sparse_enabled(void)
++{
++   return dev_tls_num_knob("PANVK_TLS_SPARSE", "debug.panvk.tls_sparse", 0) != 0;
++}
++
++static uint64_t
++dev_tls_shrink_ns(void)
++{
++   const uint64_t ms =
++      dev_tls_num_knob("PANVK_TLS_SHRINK_MS", "debug.panvk.tls_shrink_ms", 0);
++   return ms > UINT64_MAX / 1000000ull ? UINT64_MAX : ms * 1000000ull;
++}
++
++static uint64_t
++dev_tls_page(void)
++{
++   const long p = sysconf(_SC_PAGESIZE);
++   return p > 0 ? (uint64_t)p : 4096;
++}
++
++static struct panvk_priv_bo *
++dev_tls_create(struct panvk_device *dev, const struct pan_kmod_dev_props *props,
++               uint32_t thread_size, uint32_t threads, uint32_t range,
++               uint64_t per_core, uint64_t span)
++{
++   const uint32_t flags =
++      panvk_device_adjust_bo_flags(dev, PAN_KMOD_BO_FLAG_NO_MMAP);
++   const uint64_t present = props->shader_present;
++   const unsigned cores = util_bitcount64(present);
++   struct panvk_priv_bo *bo = NULL;
++
++   if (pan_kmod_kbase_is_csf(dev->kmod.dev) && dev_tls_sparse_enabled() &&
++       !dev->thread_stacks.sparse_broken && !dev->debug.decode_ctx &&
++       cores && cores < range && range <= 64 &&
++       !(per_core % dev_tls_page()) &&
++       !(flags & PAN_KMOD_BO_FLAG_GPU_UNCACHED)) {
++      const uint64_t backing = per_core * cores;
++      if (panvk_priv_bo_create(dev, backing, flags,
++                               VK_SYSTEM_ALLOCATION_SCOPE_DEVICE,
++                               &bo) == VK_SUCCESS) {
++         int err = 0;
++         const uint64_t va = pan_kmod_kbase_bo_alias_cores(bo->bo, present,
++                                                           range, per_core,
++                                                           &err);
++         if (va) {
++            bo->addr.dev = va;
++            bo->alias_size = span;
++            mesa_logi("panvk: device TLS %" PRIu32 " B/thread x %" PRIu32
++                      " threads x %" PRIu32 " core IDs (%u cores, mask 0x%"
++                      PRIx64 ") backed_B=%" PRIu64 " full_B=%" PRIu64
++                      " sparse=1",
++                      thread_size, threads, range, cores, present,
++                      (uint64_t)pan_kmod_bo_size(bo->bo), span);
++            return bo;
++         }
++         panvk_priv_bo_unref(bo);
++         bo = NULL;
++         if (err != ENOMEM && err != ENOSPC)
++            dev->thread_stacks.sparse_broken = true;
++      }
++   }
++
++   if (panvk_priv_bo_create(dev, span, flags, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE,
++                            &bo) != VK_SUCCESS)
++      return NULL;
++
++   mesa_logi("panvk: device TLS %" PRIu32 " B/thread x %" PRIu32 " threads x %"
++             PRIu32 " core IDs (%u cores, mask 0x%" PRIx64 ") backed_B=%"
++             PRIu64 " full_B=%" PRIu64 " sparse=0",
++             thread_size, threads, range, cores, present,
++             (uint64_t)pan_kmod_bo_size(bo->bo), span);
++   return bo;
++}
++
+ /* A reference on the device's thread stacks, replaced by larger ones first if a thread needs more
+  * than they give it. *thread_size comes back as the size every job using them has to declare. */
+ static struct panvk_priv_bo *
+@@ -50,23 +157,41 @@ get_thread_stacks(struct panvk_device *dev, uint32_t *thread_size)
+    const struct pan_kmod_dev_props *props =
+       &to_panvk_physical_device(dev->vk.physical)->kmod.dev->props;
+    const uint32_t needed = 16u << pan_get_stack_shift(*thread_size);
++   const uint32_t threads = pan_query_thread_tls_alloc(props);
++   const uint32_t range = pan_query_core_id_range(props);
+    struct panvk_priv_bo *stacks = NULL;
+ 
++   if (!threads || !range || needed > UINT64_MAX / threads)
++      return NULL;
++   const uint64_t per_core = (uint64_t)needed * threads;
++   if (per_core > UINT64_MAX / range)
++      return NULL;
++   const uint64_t span = per_core * range;
++
++   const uint64_t shrink_ns = dev_tls_shrink_ns();
++   const uint64_t now = shrink_ns ? os_time_get_nano() : 0;
++
+    simple_mtx_lock(&dev->thread_stacks.lock);
+ 
+-   if (dev->thread_stacks.thread_size < needed) {
+-      const unsigned size =
+-         pan_get_total_stack_size(needed, pan_query_thread_tls_alloc(props),
+-                                  pan_query_core_id_range(props));
+-      struct panvk_priv_bo *larger;
++   bool replace = dev->thread_stacks.thread_size < needed;
++   if (!replace && dev->thread_stacks.bo && shrink_ns) {
++      if (needed > dev->thread_stacks.thread_size / 2 ||
++          !dev->thread_stacks.last_big_ns) {
++         dev->thread_stacks.last_big_ns = now;
++      } else if (needed <= dev->thread_stacks.thread_size / 4 &&
++                 now - dev->thread_stacks.last_big_ns > shrink_ns) {
++         replace = true;
++      }
++   }
+ 
+-      if (panvk_priv_bo_create(
+-             dev, size,
+-             panvk_device_adjust_bo_flags(dev, PAN_KMOD_BO_FLAG_NO_MMAP),
+-             VK_SYSTEM_ALLOCATION_SCOPE_DEVICE, &larger) == VK_SUCCESS) {
++   if (replace) {
++      struct panvk_priv_bo *next =
++         dev_tls_create(dev, props, needed, threads, range, per_core, span);
++      if (next) {
+          panvk_priv_bo_unref(dev->thread_stacks.bo);
+-         dev->thread_stacks.bo = larger;
++         dev->thread_stacks.bo = next;
+          dev->thread_stacks.thread_size = needed;
++         dev->thread_stacks.last_big_ns = now;
+       }
+    }
+ 
+diff --git a/src/panfrost/vulkan/panvk_device.h b/src/panfrost/vulkan/panvk_device.h
+index da84198..3e037da 100644
+--- a/src/panfrost/vulkan/panvk_device.h
++++ b/src/panfrost/vulkan/panvk_device.h
+@@ -90,6 +90,8 @@ struct panvk_device {
+       simple_mtx_t lock;
+       struct panvk_priv_bo *bo;
+       uint32_t thread_size;
++      uint64_t last_big_ns;
++      bool sparse_broken;
+    } thread_stacks;
+ 
+    /* v6/v7: the internal geometry shaders that draw triangles as lines ([0]) or points ([1]) for
+diff --git a/src/panfrost/vulkan/panvk_priv_bo.c b/src/panfrost/vulkan/panvk_priv_bo.c
+index 2b77d64..1656938 100644
+--- a/src/panfrost/vulkan/panvk_priv_bo.c
++++ b/src/panfrost/vulkan/panvk_priv_bo.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include <assert.h>
++#include <sys/mman.h>
+ 
+ #include "vk_alloc.h"
+ #include "vk_log.h"
+@@ -136,21 +137,22 @@ static void
+ panvk_priv_bo_destroy(struct panvk_priv_bo *priv_bo)
+ {
+    struct panvk_device *dev = priv_bo->dev;
++   const uint64_t bo_size = priv_bo->alias_size
++                               ? priv_bo->alias_size
++                               : pan_kmod_bo_size(priv_bo->bo);
+ 
+-   panvk_address_binding_report(dev, NULL, priv_bo->addr.dev,
+-                                pan_kmod_bo_size(priv_bo->bo),
++   panvk_address_binding_report(dev, NULL, priv_bo->addr.dev, bo_size,
+                                 VK_DEVICE_ADDRESS_BINDING_TYPE_UNBIND_EXT);
+ 
+    if (dev->debug.decode_ctx) {
+-      pandecode_inject_free(dev->debug.decode_ctx, priv_bo->addr.dev,
+-                            pan_kmod_bo_size(priv_bo->bo));
++      pandecode_inject_free(dev->debug.decode_ctx, priv_bo->addr.dev, bo_size);
+    }
+ 
+    struct pan_kmod_vm_op op = {
+       .type = PAN_KMOD_VM_OP_TYPE_UNMAP,
+       .va = {
+          .start = priv_bo->addr.dev,
+-         .size = pan_kmod_bo_size(priv_bo->bo),
++         .size = bo_size,
+       },
+    };
+    ASSERTED int ret =
+@@ -166,6 +168,13 @@ panvk_priv_bo_destroy(struct panvk_priv_bo *priv_bo)
+       assert(!ret);
+    }
+ 
++   /* A kbase MEM_ALIAS region is SAME_VA; munmap() tears it down before
++    * dropping the backing BO reference. */
++   if (priv_bo->alias_size) {
++      ret = munmap((void *)(uintptr_t)priv_bo->addr.dev, priv_bo->alias_size);
++      assert(!ret);
++   }
++
+    pan_kmod_bo_put(priv_bo->bo);
+    vk_free(&dev->vk.alloc, priv_bo);
+ }
+diff --git a/src/panfrost/vulkan/panvk_priv_bo.h b/src/panfrost/vulkan/panvk_priv_bo.h
+index 3f570a4..c5ac30a 100644
+--- a/src/panfrost/vulkan/panvk_priv_bo.h
++++ b/src/panfrost/vulkan/panvk_priv_bo.h
+@@ -23,6 +23,9 @@ struct panvk_priv_bo {
+       uint64_t dev;
+       void *host;
+    } addr;
++   /* When non-zero, addr.dev is a kbase SAME_VA MEM_ALIAS region of this size
++    * over bo (sparse device TLS), unmapped before putting bo. */
++   uint64_t alias_size;
+ };
+ 
+ VkResult panvk_priv_bo_create(struct panvk_device *dev, uint64_t size,

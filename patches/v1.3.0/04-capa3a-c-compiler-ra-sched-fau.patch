@@ -1,0 +1,753 @@
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+--- a/src/panfrost/vulkan/panvk_vX_shader.c	2026-12-25 13:20:52.628832995 -0600
++++ b/src/panfrost/vulkan/panvk_vX_shader.c	2026-12-25 13:20:52.595894393 -0600
+@@ -1185,6 +1185,16 @@
+             nir_address_format_32bit_offset);
+    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
+             nir_address_format_64bit_global);
++   /* nir_lower_explicit_io keeps a buffer's index and the offset into it in
++    * one vector, and divergence is per vector: with an offset that differs
++    * per invocation, the non-uniform lowering below would put a loop around
++    * the access although every invocation uses the same buffer. Copy
++    * propagation separates the two. The folding is for the back end, which
++    * merges neighbouring loads only when their constant offsets are
++    * literals (nir_opt_load_store_vectorize).
++    * Run before nir_lower_robust_access so software bounds checks stay intact. */
++   NIR_PASS(_, nir, nir_opt_copy_prop);
++   NIR_PASS(_, nir, nir_opt_constant_folding);
+ 
+    /* nir_lower_ssbo lowers SSBO writes to unbounded store_global, so the
+     * descriptor-level bounds check Mali HW does for native buffer
+@@ -1248,6 +1258,8 @@
+ 
+       NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_shared,
+                nir_address_format_32bit_offset);
++      /* Literal offsets, as for the buffers above. */
++      NIR_PASS(_, nir, nir_opt_constant_folding);
+    }
+ 
+    if (nir->info.zero_initialize_shared_memory && nir->info.shared_size > 0) {
+diff --git a/src/panfrost/compiler/bifrost/valhall/va_compiler.h b/src/panfrost/compiler/bifrost/valhall/va_compiler.h
+--- a/src/panfrost/compiler/bifrost/valhall/va_compiler.h	2026-12-25 13:20:52.616029594 -0600
++++ b/src/panfrost/compiler/bifrost/valhall/va_compiler.h	2026-12-25 13:20:52.616121294 -0600
+@@ -18,6 +18,7 @@
+ void va_repair_fau(bi_builder *b, bi_instr *I);
+ void va_fuse_add_imm(bi_instr *I);
+ void va_lower_constants(bi_context *ctx, bi_instr *I, struct hash_table_u64 *counts, uint32_t min_fau_count);
++void va_pair_constants(bi_context *ctx, bi_instr *I);
+ void va_count_constants(bi_context *ctx, bi_instr *I, struct hash_table_u64 *counts);
+ void va_lower_isel(bi_context *ctx);
+ void va_assign_slots(bi_context *ctx);
+diff --git a/src/panfrost/compiler/bifrost/valhall/va_lower_constants.c b/src/panfrost/compiler/bifrost/valhall/va_lower_constants.c
+--- a/src/panfrost/compiler/bifrost/valhall/va_lower_constants.c	2026-12-25 13:20:52.618393994 -0600
++++ b/src/panfrost/compiler/bifrost/valhall/va_lower_constants.c	2026-12-25 13:20:52.618486394 -0600
+@@ -379,6 +379,92 @@
+    }
+ }
+ 
++/*
++ * Pre-pass version of two-constant pairing (runs before const_hist counting so
++ * paired constants like UBO offset + buffer handle do not get pushed separately
++ * or starve each other). Leaves half of PAN_MAX_PUSH available for standalone
++ * constants, strictly respects fau->reserved alignment, rejects instructions
++ * that already own an FAU slot (including LUT immediates / special values),
++ * and skips 64-bit / non-32-bit / swizzled / abs operands.
++ */
++void
++va_pair_constants(bi_context *ctx, bi_instr *I)
++{
++   struct pan_fau_layout *fau = ctx->info.fau;
++   const bool is_signed = valhall_opcodes[I->op].is_signed;
++   unsigned srcs[3], nr = 0;
++   uint32_t vals[2];
++   unsigned nr_vals = 0;
++
++   bi_foreach_src(I, s) {
++      bi_index src = I->src[s];
++
++      if (src.type == BI_INDEX_FAU)
++         return;
++      if (src.type != BI_INDEX_CONSTANT ||
++          s < valhall_opcodes[I->op].nr_staging_srcs)
++         continue;
++
++      const struct va_src_info info = va_src_info(I->op, s);
++      if (info.size != VA_SIZE_32 || src.swizzle != BI_SWIZZLE_H01 || src.abs)
++         return;
++
++      const uint32_t value = va_resolve_swizzles(ctx, I, s);
++
++      /* A LUT immediate occupies the single 64-bit FAU slot as well. */
++      if (!bi_is_null(va_lookup_constant(value, info, is_signed)))
++         return;
++
++      if (!(nr_vals == 1 && vals[0] == value) &&
++          !(nr_vals == 2 && (vals[0] == value || vals[1] == value))) {
++         if (nr_vals == 2)
++            return;
++         vals[nr_vals++] = value;
++      }
++      if (nr == ARRAY_SIZE(srcs))
++         return;
++      srcs[nr++] = s;
++   }
++
++   if (nr_vals != 2)
++      return;
++
++   int idx = -1;
++   for (unsigned i = ALIGN_POT(fau->reserved, 2); i + 1 < fau->count; i += 2) {
++      if (!BITSET_TEST(fau->is_const, i) || !BITSET_TEST(fau->is_const, i + 1))
++         continue;
++      const uint32_t lo = fau->words[i].constant, hi = fau->words[i + 1].constant;
++      if ((lo == vals[0] && hi == vals[1]) || (lo == vals[1] && hi == vals[0])) {
++         idx = i;
++         break;
++      }
++   }
++
++   if (idx < 0) {
++      const unsigned align = fau->count & 1;
++
++      /* Leave room for constants that are used alone */
++      if (pan_fau_available(fau) < 2 + align + PAN_MAX_PUSH / 2)
++         return;
++
++      if (align)
++         pan_fau_emit_const(fau, vals[0]);
++
++      idx = pan_fau_emit_const(fau, vals[0]);
++      pan_fau_emit_const(fau, vals[1]);
++   }
++
++   for (unsigned i = 0; i < nr; ++i) {
++      const unsigned s = srcs[i];
++      const uint32_t value = va_resolve_swizzles(ctx, I, s);
++      const bool hi = fau->words[idx + 1].constant == value &&
++                      fau->words[idx].constant != value;
++      bi_index cons = bi_fau((enum bir_fau)(BIR_FAU_UNIFORM | (idx >> 1)), hi);
++      cons.neg = I->src[s].neg;
++      I->src[s] = cons;
++   }
++}
++
+ void
+ va_lower_constants(bi_context *ctx, bi_instr *I, struct hash_table_u64 *counts, uint32_t min_fau_count)
+ {
+diff --git a/src/panfrost/compiler/bifrost/bifrost_compile.c b/src/panfrost/compiler/bifrost/bifrost_compile.c
+--- a/src/panfrost/compiler/bifrost/bifrost_compile.c	2026-12-25 13:20:52.621436394 -0600
++++ b/src/panfrost/compiler/bifrost/bifrost_compile.c	2026-12-25 13:20:52.621605594 -0600
+@@ -4413,6 +4413,13 @@
+       va_lower_isel(ctx);
+       va_optimize(ctx);
+ 
++      if (ctx->inputs->fau.promote_immediates) {
++         bi_foreach_instr_global(ctx, I) {
++            if (I->op != BI_OPCODE_PHI)
++               va_pair_constants(ctx, I);
++         }
++      }
++
+       /* Count how often a specific constant appears. */
+       struct hash_table_u64 *const_hist = _mesa_hash_table_u64_create(ctx);
+       bi_foreach_instr_global_safe(ctx, I) {
+diff --git a/src/panfrost/compiler/bifrost/bi_pressure_schedule.c b/src/panfrost/compiler/bifrost/bi_pressure_schedule.c
+--- a/src/panfrost/compiler/bifrost/bi_pressure_schedule.c	2026-12-25 13:20:52.623469794 -0600
++++ b/src/panfrost/compiler/bifrost/bi_pressure_schedule.c	2026-12-25 13:20:52.623549594 -0600
+@@ -8,7 +8,22 @@
+ #include "util/dag.h"
+ #include "compiler.h"
+ 
++/* How to pick between instructions that are ready. No rule is the best one for
++ * every shader, see bi_pressure_schedule().
++ */
++struct sched_rule {
++   /* Between equals, prefer the one that comes last in the original order.
++    * Scheduling is bottom-up, so this changes the order less. */
++   bool keep_order;
++
++   /* Judge a SPLIT together with the wide load it belongs to. The SPLIT itself
++    * frees nothing, only the load behind it does. */
++   bool look_through_split;
++};
++
+ struct sched_ctx {
++   struct sched_rule rule;
++
+    /* Dependency graph */
+    struct dag *dag;
+ 
+@@ -21,6 +36,12 @@
+ 
+    /* Instruction this node represents */
+    bi_instr *instr;
++
++   /* For a SPLIT, the node in the same block that writes its source */
++   struct sched_node *split_src;
++
++   /* Position in the block before scheduling */
++   unsigned index;
+ };
+ 
+ static void
+@@ -33,11 +54,12 @@
+ static struct dag *
+ create_dag(bi_context *ctx, bi_block *block, void *memctx)
+ {
+-   struct dag *dag = dag_create(ctx);
++   struct dag *dag = dag_create(memctx);
+ 
+    struct sched_node **last_write =
+       calloc(ctx->ssa_alloc, sizeof(struct sched_node *));
+    struct sched_node *coverage = NULL;
++   unsigned index = 0;
+    struct sched_node *preload = NULL;
+ 
+    /* Last memory load, to serialize stores against */
+@@ -55,12 +77,16 @@
+ 
+       struct sched_node *node = rzalloc(memctx, struct sched_node);
+       node->instr = I;
++      node->index = index++;
+       dag_init_node(dag, &node->dag);
+ 
+       /* Reads depend on writes, no other hazards in SSA */
+       bi_foreach_ssa_src(I, s)
+          add_dep(node, last_write[I->src[s].value]);
+ 
++      if (I->op == BI_OPCODE_SPLIT_I32 && bi_is_ssa(I->src[0]))
++         node->split_src = last_write[I->src[0].value];
++
+       bi_foreach_dest(I, d)
+          last_write[I->dest[d].value] = node;
+ 
+@@ -201,6 +227,23 @@
+    return delta;
+ }
+ 
++/* The change in pressure from scheduling a SPLIT and then its wide load. */
++static signed
++calculate_split_delta(const struct sched_node *n, BITSET_WORD *live)
++{
++   const bi_index vec = n->instr->src[0];
++   signed delta = calculate_pressure_delta(n->instr, live);
++
++   /* Something else needs the vector, so the load cannot follow */
++   if (BITSET_TEST(live, vec.value))
++      return delta;
++
++   BITSET_SET(live, vec.value);
++   delta += calculate_pressure_delta(n->split_src->instr, live);
++   BITSET_CLEAR(live, vec.value);
++   return delta;
++}
++
+ /*
+  * Choose the next instruction, bottom-up. For now we use a simple greedy
+  * heuristic: choose the instruction that has the best effect on liveness.
+@@ -212,9 +255,12 @@
+    struct sched_node *best = NULL;
+ 
+    list_for_each_entry(struct sched_node, n, &s->dag->heads, dag.link) {
+-      int32_t delta = calculate_pressure_delta(n->instr, s->live);
++      int32_t delta = s->rule.look_through_split && n->split_src
++                         ? calculate_split_delta(n, s->live)
++                         : calculate_pressure_delta(n->instr, s->live);
+ 
+-      if (delta < min_delta) {
++      if (!best || delta < min_delta ||
++          (s->rule.keep_order && delta == min_delta && n->index > best->index)) {
+          best = n;
+          min_delta = delta;
+       }
+@@ -274,8 +320,8 @@
+    free(schedule);
+ }
+ 
+-void
+-bi_pressure_schedule(bi_context *ctx)
++static void
++schedule_shader(bi_context *ctx, struct sched_rule rule)
+ {
+    bi_compute_liveness_ssa(ctx);
+    void *memctx = ralloc_context(ctx);
+@@ -283,7 +329,8 @@
+       ralloc_array(memctx, BITSET_WORD, BITSET_WORDS(ctx->ssa_alloc));
+ 
+    bi_foreach_block(ctx, block) {
+-      struct sched_ctx sctx = {.dag = create_dag(ctx, block, memctx),
++      struct sched_ctx sctx = {.rule = rule,
++                               .dag = create_dag(ctx, block, memctx),
+                                .live = live};
+ 
+       pressure_schedule_block(ctx, block, &sctx);
+@@ -291,3 +338,87 @@
+ 
+    ralloc_free(memctx);
+ }
++
++/* Saves the order of all instructions, or puts a saved order back. */
++static void
++save_order(bi_context *ctx, bi_instr **order)
++{
++   bi_foreach_instr_global(ctx, I)
++      *(order++) = I;
++}
++
++static void
++restore_order(bi_context *ctx, bi_instr **order)
++{
++   /* Scheduling only moves instructions inside their block */
++   bi_foreach_block(ctx, block) {
++      unsigned count = list_length(&block->instructions);
++
++      list_inithead(&block->instructions);
++      for (unsigned i = 0; i < count; ++i)
++         list_addtail(&(*(order++))->link, &block->instructions);
++   }
++}
++
++static unsigned
++register_demand(bi_context *ctx)
++{
++   bi_compute_liveness_ssa(ctx);
++   return bi_calc_register_demand(ctx);
++}
++
++void
++bi_pressure_schedule(bi_context *ctx)
++{
++   static const struct sched_rule rules[] = {
++      {.keep_order = false, .look_through_split = false},
++      {.keep_order = false, .look_through_split = true},
++      {.keep_order = true, .look_through_split = false},
++      {.keep_order = true, .look_through_split = true},
++   };
++   /* Nothing to gain below this, the shader runs with all threads */
++   const unsigned enough = 32;
++
++   unsigned count = 0;
++   bi_foreach_instr_global(ctx, I)
++      count++;
++
++   if (!count)
++      return;
++
++   /* Cap extra scheduling attempts deterministically so giant BOTW/Eden
++    * shaders never blow the 40s compile watchdog. */
++   unsigned max_rules = ARRAY_SIZE(rules);
++   if (count > 2048 || ctx->num_blocks > 64)
++      max_rules = 1;
++   else if (count > 1024 || ctx->num_blocks > 32)
++      max_rules = 2;
++
++   if (max_rules == 1) {
++      schedule_shader(ctx, rules[0]);
++      return;
++   }
++
++   bi_instr **original = malloc(sizeof(*original) * count);
++   bi_instr **best = malloc(sizeof(*best) * count);
++   unsigned best_demand = UINT_MAX;
++
++   save_order(ctx, original);
++
++   for (unsigned i = 0; i < max_rules && best_demand > enough; ++i) {
++      if (i)
++         restore_order(ctx, original);
++
++      schedule_shader(ctx, rules[i]);
++
++      const unsigned demand = register_demand(ctx);
++      if (demand < best_demand) {
++         best_demand = demand;
++         save_order(ctx, best);
++      }
++   }
++
++   restore_order(ctx, best);
++   free(original);
++   free(best);
++}
+diff --git a/src/panfrost/compiler/bifrost/bi_ra.c b/src/panfrost/compiler/bifrost/bi_ra.c
+--- a/src/panfrost/compiler/bifrost/bi_ra.c	2026-12-25 13:20:52.628439995 -0600
++++ b/src/panfrost/compiler/bifrost/bi_ra.c	2026-12-25 13:20:52.626013495 -0600
+@@ -10,6 +10,11 @@
+ #include "nodearray.h"
+ #include "valhall.h"
+ 
++struct lcra_copy {
++   unsigned node;
++   signed offset;
++};
++
+ struct lcra_state {
+    unsigned node_count;
+    uint64_t *affinity;
+@@ -26,9 +31,20 @@
+     */
+    nodearray *linear;
+ 
++   /* Snapshot of forced / pre-coalesced registers taken before solving, so
++    * retries always restore ABI-pinned and pre-coalesced constraints. */
++   unsigned *forced;
++
+    /* Before solving, forced registers; after solving, solutions. */
+    unsigned *solutions;
+ 
++   /** Order to solve the nodes in, or NULL to solve them by index */
++   unsigned *order;
++
++   /** Copies between nodes for copy-aware register selection, or NULL */
++   struct lcra_copy *copies;
++   unsigned *copy_start;
++
+    /** Node which caused register allocation to fail */
+    unsigned spill_node;
+ };
+@@ -47,10 +63,12 @@
+    l->node_count = node_count;
+ 
+    l->linear = calloc(sizeof(l->linear[0]), node_count);
++   l->forced = calloc(sizeof(l->forced[0]), node_count);
+    l->solutions = calloc(sizeof(l->solutions[0]), node_count);
+    l->affinity = calloc(sizeof(l->affinity[0]), node_count);
+ 
+    memset(l->solutions, ~0, sizeof(l->solutions[0]) * node_count);
++   memset(l->forced, ~0, sizeof(l->forced[0]) * node_count);
+ 
+    return l;
+ }
+@@ -63,7 +81,11 @@
+ 
+    free(l->linear);
+    free(l->affinity);
++   free(l->forced);
+    free(l->solutions);
++   free(l->order);
++   free(l->copies);
++   free(l->copy_start);
+    free(l);
+ }
+ 
+@@ -141,28 +163,74 @@
+    return true;
+ }
+ 
++/* Try copy-preferred registers first (highest savings first), then fall back
++ * to lowest allowed register. Avoids testing all 64 registers unnecessarily. */
+ static bool
+-lcra_solve(struct lcra_state *l)
++lcra_pick_and_place(struct lcra_state *l, unsigned step)
+ {
+-   for (unsigned step = 0; step < l->node_count; ++step) {
+-      if (l->solutions[step] != ~0)
+-         continue;
+-      if (l->affinity[step] == 0)
+-         continue;
++   const uint64_t affinity = l->affinity[step];
++   uint64_t tried = 0;
+ 
+-      bool succ = false;
++   if (l->copies) {
++      uint8_t saved[64] = {0};
++      uint64_t candidates = 0;
++
++      for (unsigned c = l->copy_start[step]; c < l->copy_start[step + 1]; ++c) {
++         const unsigned other = l->solutions[l->copies[c].node];
++         if (other == ~0u)
++            continue;
+ 
+-      u_foreach_bit64(r, l->affinity[step]) {
+-         l->solutions[step] = r;
++         const signed reg = (signed)other + l->copies[c].offset;
++         if (reg < 0 || reg >= 64 || !(affinity & BITFIELD64_BIT(reg)))
++            continue;
+ 
+-         if (lcra_test_linear(l, l->solutions, step)) {
+-            succ = true;
+-            break;
++         if (saved[reg] < UINT8_MAX)
++            saved[reg]++;
++         candidates |= BITFIELD64_BIT(reg);
++      }
++
++      while (candidates) {
++         unsigned best_reg = ~0u;
++         unsigned best_saved = 0;
++         u_foreach_bit64(r, candidates) {
++            if (saved[r] > best_saved) {
++               best_saved = saved[r];
++               best_reg = r;
++            }
+          }
++         candidates &= ~BITFIELD64_BIT(best_reg);
++         tried |= BITFIELD64_BIT(best_reg);
++
++         l->solutions[step] = best_reg;
++         if (lcra_test_linear(l, l->solutions, step))
++            return true;
+       }
++   }
++
++   u_foreach_bit64(r, affinity & ~tried) {
++      l->solutions[step] = r;
++
++      if (lcra_test_linear(l, l->solutions, step))
++         return true;
++   }
++
++   l->solutions[step] = ~0u;
++   return false;
++}
+ 
+-      /* Out of registers - prepare to spill */
+-      if (!succ) {
++static bool
++lcra_solve(struct lcra_state *l)
++{
++   for (unsigned n = 0; n < l->node_count; ++n) {
++      const unsigned step = l->order ? l->order[n] : n;
++
++      if (l->solutions[step] != ~0)
++         continue;
++      if (l->affinity[step] == 0)
++         continue;
++
++      if (!lcra_pick_and_place(l, step)) {
++         /* Out of registers - prepare to spill */
+          l->spill_node = step;
+          return false;
+       }
+@@ -171,6 +239,14 @@
+    return true;
+ }
+ 
++static bool
++lcra_solve_from_forced(struct lcra_state *l)
++{
++   if (l->node_count)
++      memcpy(l->solutions, l->forced, sizeof(l->solutions[0]) * l->node_count);
++   return lcra_solve(l);
++}
++
+ /* Register spilling is implemented with a cost-benefit system. Costs are set
+  * by the user. Benefits are calculated from the constraints. */
+ 
+@@ -812,7 +888,146 @@
+       }
+    }
+ 
+-   *success = lcra_solve(l);
++   /* Snapshot forced/preloaded ABI registers (and pre-coalesced reg moves)
++    * after bi_compute_interference() has also applied Capa 1's sample_id
++    * protection on l->affinity, so retries always preserve them. */
++   if (l->node_count)
++      memcpy(l->forced, l->solutions, sizeof(l->forced[0]) * l->node_count);
++
++   *success = false;
++   return l;
++}
++
++static bool
++bi_is_node_copy(const bi_instr *I, unsigned node_count)
++{
++   return I->op == BI_OPCODE_MOV_I32 && bi_is_ssa(I->dest[0]) &&
++          bi_is_ssa(I->src[0]) && !I->dest[0].memory && !I->src[0].memory &&
++          !I->src[0].abs && !I->src[0].neg &&
++          I->src[0].swizzle == BI_SWIZZLE_H01 &&
++          I->dest[0].value != I->src[0].value &&
++          I->dest[0].value < node_count && I->src[0].value < node_count;
++}
++
++/* Finds the copies between nodes, for lcra_pick_and_place(). */
++static void
++bi_lcra_find_copies(bi_context *ctx, struct lcra_state *l)
++{
++   const unsigned n = l->node_count;
++   if (!n)
++      return;
++
++   l->copy_start = calloc(n + 2, sizeof(*l->copy_start));
++
++   /* Count into [i + 2], so that filling moves the starts into place */
++   bi_foreach_instr_global(ctx, I) {
++      if (bi_is_node_copy(I, n)) {
++         l->copy_start[I->dest[0].value + 2]++;
++         l->copy_start[I->src[0].value + 2]++;
++      }
++   }
++
++   for (unsigned i = 2; i < n + 2; ++i)
++      l->copy_start[i] += l->copy_start[i - 1];
++
++   l->copies = malloc(sizeof(*l->copies) * MAX2(l->copy_start[n + 1], 1));
++
++   bi_foreach_instr_global(ctx, I) {
++      if (!bi_is_node_copy(I, n))
++         continue;
++
++      const bi_index d = I->dest[0], s = I->src[0];
++      const signed offset = (signed)s.offset - (signed)d.offset;
++
++      l->copies[l->copy_start[d.value + 1]++] =
++         (struct lcra_copy){.node = s.value, .offset = offset};
++      l->copies[l->copy_start[s.value + 1]++] =
++         (struct lcra_copy){.node = d.value, .offset = -offset};
++   }
++}
++
++static void
++bi_lcra_forget_copies(struct lcra_state *l)
++{
++   free(l->copies);
++   free(l->copy_start);
++   l->copies = NULL;
++   l->copy_start = NULL;
++}
++
++/* Bound reorder retries deterministically by shader size/blocks to stay well
++ * under BOTW/Eden's 40s compile watchdog. */
++static unsigned
++bi_max_lcra_reorders(const bi_context *ctx, const struct lcra_state *l)
++{
++   if (l->node_count > 1024 || ctx->num_blocks > 64)
++      return 0;
++   if (l->node_count > 512 || ctx->num_blocks > 32)
++      return 8;
++   if (l->node_count > 256)
++      return 16;
++   return 64;
++}
++
++/* First fit depends on the order of the nodes. Move the node that failed to
++ * the front and solve again, restoring forced/preloaded constraints every time. */
++static bool
++bi_solve_lcra_reorder(struct lcra_state *l, unsigned max_reorders)
++{
++   if (!max_reorders || !l->node_count)
++      return false;
++
++   bool success = false;
++   l->order = malloc(sizeof(*l->order) * l->node_count);
++   for (unsigned i = 0; i < l->node_count; ++i)
++      l->order[i] = i;
++
++   for (unsigned i = 0; i < max_reorders && !success; ++i) {
++      unsigned pos = 0;
++      while (pos < l->node_count && l->order[pos] != l->spill_node)
++         ++pos;
++
++      if (pos == 0 || pos >= l->node_count)
++         break;
++
++      memmove(l->order + 1, l->order, sizeof(*l->order) * pos);
++      l->order[0] = l->spill_node;
++
++      success = lcra_solve_from_forced(l);
++   }
++
++   free(l->order);
++   l->order = NULL;
++   return success;
++}
++
++static struct lcra_state *
++bi_allocate_registers_retry(bi_context *ctx, bool *success, bool full_regs,
++                            bool try_copies, bool try_reorder)
++{
++   struct lcra_state *l = bi_allocate_registers(ctx, success, full_regs);
++   const unsigned max_reorders =
++      try_reorder ? bi_max_lcra_reorders(ctx, l) : 0;
++   const bool allow_copies =
++      try_copies && l->node_count > 0 &&
++      l->node_count <= 2048 && ctx->num_blocks <= 128;
++
++   if (allow_copies)
++      bi_lcra_find_copies(ctx, l);
++
++   *success = lcra_solve_from_forced(l);
++   if (!*success && max_reorders)
++      *success = bi_solve_lcra_reorder(l, max_reorders);
++
++   /* Always fall back to plain first-fit (without copy bias) so copies never
++    * cost half occupancy or trigger unnecessary spills, and l->spill_node
++    * reflects the unbiased solve for the spiller. */
++   if (!*success && l->copies) {
++      bi_lcra_forget_copies(l);
++      *success = lcra_solve_from_forced(l);
++      if (!*success && max_reorders)
++         *success = bi_solve_lcra_reorder(l, max_reorders);
++   }
+ 
+    return l;
+ }
+@@ -1734,6 +1949,9 @@
+    if (ctx->arch >= 9)
+       va_lower_split_64bit(ctx);
+ 
++   unsigned min_regs = UINT_MAX;
++   bool have_min_regs = false;
++
+    /* get estimate of register demand (must be done in SSA form)
+     * and do a preliminary spill; this doesn't have to be perfect,
+     * since register allocation can spill too, but RA is really slow
+@@ -1775,9 +1993,19 @@
+             fprintf(stderr, "\nspill_registers=%d\n", spill_count);
+             bi_print_shader(ctx, stderr);
+          }
++      } else {
++         min_regs = register_demand;
++         have_min_regs = true;
+       }
+    }
+ 
++   /* Recompute SSA demand only for bounded shaders if SSA spilled or NOSSARA. */
++   if (!have_min_regs && ctx->ssa_alloc <= 1024 && ctx->num_blocks <= 64) {
++      bi_compute_liveness_ssa(ctx);
++      min_regs = bi_calc_register_demand(ctx);
++   }
++   const unsigned slack = 4;
++
+    unsigned first_reg = bi_out_of_ssa(ctx);
+    struct bi_ra_snapshot plain, coalesced;
+ 
+@@ -1793,13 +2021,14 @@
+     * full register file.
+     */
+    if (ctx->arch >= 7) {
+-      l = bi_allocate_registers(ctx, &success, false);
++      const bool retry_32 = min_regs <= 32 + slack;
++      l = bi_allocate_registers_retry(ctx, &success, false, true, retry_32);
+ 
+       if (!success && coalesce) {
+          lcra_free(l);
+          bi_ra_restore(ctx, &plain);
+          bi_ra_lower(ctx, first_reg);
+-         l = bi_allocate_registers(ctx, &success, false);
++         l = bi_allocate_registers_retry(ctx, &success, false, true, retry_32);
+       }
+ 
+       if (success) {
+@@ -1811,8 +2040,9 @@
+    }
+ 
+    if (!success && coalesce) {
++      const bool retry_64 = min_regs <= BI_MAX_REGS + slack;
+       bi_ra_restore(ctx, &coalesced);
+-      l = bi_allocate_registers(ctx, &success, true);
++      l = bi_allocate_registers_retry(ctx, &success, true, true, retry_64);
+ 
+       if (success) {
+          ctx->info.work_reg_count = BI_MAX_REGS;
+@@ -1830,7 +2060,9 @@
+ 
+    /* Otherwise, use the register file and spill until we succeed */
+    while (!success && ((iter_count++) < max_iters)) {
+-      l = bi_allocate_registers(ctx, &success, true);
++      const bool first_iter = (iter_count == 1);
++      const bool retry_64 = first_iter && (min_regs <= BI_MAX_REGS + slack);
++      l = bi_allocate_registers_retry(ctx, &success, true, first_iter, retry_64);
+ 
+       if (success) {
+          ctx->info.work_reg_count = BI_MAX_REGS;
