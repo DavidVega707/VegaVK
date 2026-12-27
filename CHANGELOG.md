@@ -2,6 +2,17 @@
 
 All notable changes to **VegaVK** (`Mali-G720 MC7` / `MT6899` / `mali_kbase` r49).
 
+## `v1.4` — 2026-12-27
+
+Universal CSF (`PAN_ARCH` `v10–v14`) release, built on `v1.3.0-exp` (`838ba5c`) → [`f9c7a76`](https://github.com/DavidVega707/mali-panvk/tree/v1.4). Pure C compiler (`KRAID_NINJA_HITS=0`), Vulkan `1.4.363`, stripped `ELF64 AArch64` with `4/4 PT_LOAD Align=0x4000` (16 KiB). See [`docs/v1.4_release_notes.md`](docs/v1.4_release_notes.md).
+
+### Added / Changed
+- **`ER2` tessellation scratch + indexed pull (default ON):** `PANVK_TESS_SCRATCH=1`, `PANVK_TESS_INDEXED=1`. Cuts tessellation VS records `393,417` (`100.7 MiB`) → `219` (`39 KiB`, `-99.95%`), raising Elden Native outdoors from `3.7–3.8 fps` (`227–228 ms` GPU) to **`8.2–8.5 fps` (`105.9–107.7 ms` GPU)** (`encoder draws 10.6–24.7 → 2.58–4.21 ms`, `the rest 21.2–21.5 → 2.1–3.5 ms`, `submit lock 50.7–70.3 → 1.1–2.0 ms`).
+- **Coherency & compression defaults:** `PANVK_KBASE_COHERENT_POOLS=1` + `type 3 (0xf)` (`ACE-Lite`), `PANVK_TLS_SPARSE=1`, `PANVK_LAZY_INVAL=1`, `PANVK_BC7_COMPACT=1`, `PANVK_BC23_COMPACT=1`, per-layer CRC invalidate in `cmd_meta.c`.
+- **Safe visual default:** `PANVK_BC_LAZY_POST=0` (opt-in `=1` for ~+5% FPS; avoids rare transient streaming square artifacts).
+- **Opt-in `ER3` sync knobs (default OFF):** `PANVK_KBASE_PUMP_TRYLOCK`, `PANVK_KBASE_FAST_WAIT`, `PANVK_FAST_SUBMIT`.
+- **Cross-game references:** Valhall Native (BOTW) `23.6–26.6 fps` (`rc8`/`rc9`), BOTWRecompAndroid `23.4–24.9 fps` (`rc4`, `0` hangs/`0xc3`), Elden Native 15-min hot run (`42 °C`, `1,087–1,114` draws): `6.0–6.5 fps`, `0` faults/hangs.
+
 ## `v1.3.0` — 2026-12-25
 
 Universal CSF (`PAN_ARCH` `v10–v14`) release, branched cleanly from `v1.2.7-exp-sparse8` (`2d35b79`). Verified on **POCO X7 Pro** (Mali-G720 MC7 / MT6899 / `mali_kbase` r49 / Android 17): FauxVkTest **`0` failures** (`116` pass, `1` unsupported `wsi.present_wait`), `254/254` `MEM_ALIAS` sparse TLS checks, `0` driver errors/faults, and **16 KiB** (`0x4000`) `PT_LOAD` alignment. See [`docs/v1.3.0_release_notes.md`](docs/v1.3.0_release_notes.md).

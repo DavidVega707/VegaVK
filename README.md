@@ -5,13 +5,13 @@
 **Custom Mesa 27.0-devel PanVK Driver for Arm Mali Valhall / CSF (`v10–v14`)**  
 *Verified on POCO X7 Pro · Mali-G720 MC7 · MediaTek MT6899 · Android 17 ARM64 · `mali_kbase` r49*
 
-[![Latest Release](https://img.shields.io/github/v/release/DavidVega707/VegaVK?label=release&color=3B80B7)](https://github.com/DavidVega707/VegaVK/releases/tag/v1.3.0)
-[![FauxVkTest](https://img.shields.io/badge/FauxVkTest-116%2F116%20supported%20%7C%200%20fail-2ea44f)](docs/v1.3.0_release_notes.md)
+[![Latest Release](https://img.shields.io/github/v/release/DavidVega707/VegaVK?label=release&color=3B80B7)](https://github.com/DavidVega707/VegaVK/releases/tag/v1.4)
+[![FauxVkTest](https://img.shields.io/badge/FauxVkTest-116%2F116%20supported%20%7C%200%20fail-2ea44f)](docs/v1.4_release_notes.md)
 [![Mesa](https://img.shields.io/badge/Mesa-27.0--devel-183760)](https://github.com/DavidVega707/mali-panvk)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-[**Download v1.3.0**](https://github.com/DavidVega707/VegaVK/releases/tag/v1.3.0) ·
-[**Release Notes**](docs/v1.3.0_release_notes.md) ·
+[**Download v1.4**](https://github.com/DavidVega707/VegaVK/releases/tag/v1.4) ·
+[**Release Notes**](docs/v1.4_release_notes.md) ·
 [**Changelog**](CHANGELOG.md) ·
 [**Patch Series**](patches/README.md) ·
 [**Source Fork**](https://github.com/DavidVega707/mali-panvk)
@@ -20,16 +20,28 @@
 
 ---
 
-## Downloads — `v1.3.0` Universal CSF (`v10–v14`)
+## Downloads — `v1.4` Universal CSF (`v10–v14`)
 
 | Variant | Description | Package | Branch |
 | :--- | :--- | :--- | :--- |
-| **`v1.3.0` *(Recommended)*** | Stable stack: Capa 1 + 2A + 2C fixes (`0028` 64 KiB sparse alignment fix, Mesa 26.3.3 fixes) with conservative defaults (`PANVK_TLS_SPARSE=0`, `PANVK_WLS_DRAIN=0`). | [VegaVK-v1.3.0-Universal-CSF.zip](https://github.com/DavidVega707/VegaVK/releases/download/v1.3.0/VegaVK-v1.3.0-Universal-CSF.zip) | [`v1.3.0-stable`](https://github.com/DavidVega707/mali-panvk/tree/v1.3.0-stable) (`3efa8a4`) |
-| **`v1.3.0-exp` *(Experimental)*** | Stable + Capa 3A Valhall compiler optimizations (`-27.8%` shader compile time, `0033` `dag_create(memctx)` leak fix, FAU constant pairs) + `PANVK_TLS_SPARSE=1` default (overridable to `0`). | [VegaVK-v1.3.0-exp-Universal-CSF.zip](https://github.com/DavidVega707/VegaVK/releases/download/v1.3.0/VegaVK-v1.3.0-exp-Universal-CSF.zip) | [`v1.3.0-exp`](https://github.com/DavidVega707/mali-panvk/tree/v1.3.0-exp) (`838ba5c`) |
+| **`v1.4` *(Latest / Recommended)*** | `ER2` tessellation scratch + indexed pull (**`3.7→8.5 fps`** in Elden Native outdoors), `ACE-Lite` coherent pools (`type 3`), `PANVK_TLS_SPARSE=1`, `PANVK_LAZY_INVAL=1`, `BC → ASTC 4×4`, and safe default `PANVK_BC_LAZY_POST=0` (opt-in `=1`). | [VegaVK-v1.4-Universal-CSF.zip](https://github.com/DavidVega707/VegaVK/releases/download/v1.4/VegaVK-v1.4-Universal-CSF.zip) | [`v1.4`](https://github.com/DavidVega707/mali-panvk/tree/v1.4) (`f9c7a76`) |
 
-Full notes & env knobs: [`docs/v1.3.0_release_notes.md`](docs/v1.3.0_release_notes.md) · All packages are stripped `ELF64 AArch64` with `PT_LOAD` aligned to **16 KiB** (`0x4000`).
+Full notes & env knobs: [`docs/v1.4_release_notes.md`](docs/v1.4_release_notes.md) · Stripped `ELF64 AArch64` with `PT_LOAD` aligned to **16 KiB** (`0x4000`), pure C build (`KRAID_NINJA_HITS=0`), **Vulkan `1.4.363`**.
 
-> Previous release: **`v1.2.7`** ([`v1.2.7-rc12`](https://github.com/DavidVega707/mali-panvk/tree/v1.2.7-rc12) / [`v1.2.7-exp-sparse8`](https://github.com/DavidVega707/mali-panvk/tree/v1.2.7-exp-sparse8)) — see [`docs/v1.2.7/RELEASE_NOTES.md`](docs/v1.2.7/RELEASE_NOTES.md) and [`SHA256SUMS.txt`](SHA256SUMS.txt).
+> Previous release: **`v1.3.0`** ([`v1.3.0-stable`](https://github.com/DavidVega707/mali-panvk/tree/v1.3.0-stable) / [`v1.3.0-exp`](https://github.com/DavidVega707/mali-panvk/tree/v1.3.0-exp)) — see [`docs/v1.3.0_release_notes.md`](docs/v1.3.0_release_notes.md).
+
+## Highlights (`v1.4`)
+
+- **Elden Native tessellation breakthrough (`ER2`):** cuts VS tessellation records from `393,417` (`100.7 MiB`) to `219` (`39 KiB`, `-99.95%`), jumping outdoors from `3.7–3.8 fps` (`228 ms` GPU) to **`8.2–8.5 fps` (`106–108 ms` GPU)** at `720p / 75% / SGSR 1`.
+- **Cross-game gains (POCO X7 Pro, Mali-G720 MC7, Android 17):** Valhall Native (BOTW) **`23.6–26.6 fps`** (`rc8`/`rc9` vs `19.0–22.3` on `DanishSalute v0.7.0` and `14.8–15.4` on `faux123 beta-13`), BOTWRecompAndroid **`23.4–24.9 fps`** (`rc4`, `0` hangs / `0` `0xc3`).
+- **Safe visual defaults:** `PANVK_BC_LAZY_POST=0` default (prevents rare transient streaming square artifacts; opt in with `=1` for ~+5% FPS), plus opt-in `ER3` sync knobs (`PANVK_KBASE_PUMP_TRYLOCK`, `PANVK_KBASE_FAST_WAIT`, `PANVK_FAST_SUBMIT`).
+- **Universal CSF `v10–v14`:** preserves Mali-G1-Ultra (`arch=14`) support, `ACE-Lite` `type 3 (0xf)` coherency, `PANVK_TLS_SPARSE=1`, `BC → ASTC 4×4`, and 16 KiB `PT_LOAD` alignment.
+
+## Checksums (`v1.4`, SHA-256)
+
+| File | ZIP SHA-256 | `libvulkan_panfrost.so` SHA-256 |
+| :--- | :--- | :--- |
+| `VegaVK-v1.4-Universal-CSF.zip` | `2466903754941c82cb70eb1c6ead9844d9e32b4e5fc0b769f657ae437ca376a9` | `52794ab092876670ab9b391257d116a5330c4dca6974ea2505a5b0fb38ea42c7` |
 
 ## Highlights (`v1.3.0`)
 
