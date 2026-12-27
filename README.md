@@ -5,10 +5,10 @@
 **Mesa 27.0-devel PanVK driver for Arm Mali Valhall / CSF (`v10–v14`)**  
 *POCO X7 Pro · Mali-G720 MC7 · MT6899 · Android 17 · `mali_kbase` r49*
 
-[![Latest Release](https://img.shields.io/github/v/release/DavidVega707/VegaVK?label=release&color=3B80B7)](https://github.com/DavidVega707/VegaVK/releases/tag/v1.4)
-[![Vulkan](https://img.shields.io/badge/Vulkan-1.4.363-ac162c)](docs/v1.4_release_notes.md)
-[![Mesa](https://img.shields.io/badge/Mesa-27.0--devel-183760)](https://github.com/DavidVega707/mali-panvk)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Latest Release](docs/badges/release-v1.4.svg)](https://github.com/DavidVega707/VegaVK/releases/tag/v1.4)
+[![Vulkan](docs/badges/vulkan-1.4.363.svg)](docs/v1.4_release_notes.md)
+[![Mesa](docs/badges/mesa-27.0-devel.svg)](https://github.com/DavidVega707/mali-panvk)
+[![License: MIT](docs/badges/license-MIT.svg)](LICENSE)
 
 [**Download v1.4**](https://github.com/DavidVega707/VegaVK/releases/tag/v1.4) ·
 [**Release Notes**](docs/v1.4_release_notes.md) ·
