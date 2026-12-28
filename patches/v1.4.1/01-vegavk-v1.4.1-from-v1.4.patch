@@ -1,0 +1,1210 @@
+diff --git a/src/compiler/glsl/bc_decoder.glsl b/src/compiler/glsl/bc_decoder.glsl
+index 54d831a..51aaf26 100644
+--- a/src/compiler/glsl/bc_decoder.glsl
++++ b/src/compiler/glsl/bc_decoder.glsl
+@@ -691,7 +691,8 @@ int bc_expand(int v, int bits)
+ /* Decode a whole 4x4 BC7 block: header parsed once, per-texel tail unchanged (bit-exact).
+  * Guarded out of variants that cannot reach BC7, to cut pipeline compile time. */
+ #if defined(BC_OUT_UNORM8) || defined(BC_OUT_BC3) || defined(BC_OUT_ASTC) || defined(BC_OUT_ASTC7)
+-#if !defined(BC_TABLES_BUFFER)
++/* Use packed endpoints on the PanVK transcode paths to reduce register pressure. */
++#if !defined(BC_TABLES_BUFFER) || defined(BC_OUT_ASTC) || defined(BC_OUT_BC3)
+ 
+ /* Decode a whole 4x4 BC7 block into bc_px, bit-exact with the decoder below.
+  *
+@@ -926,7 +927,7 @@ void bc7_decode_block(uvec4 blk)
+          uint(res.r) | (uint(res.g) << 8) | (uint(res.b) << 16) | (uint(res.a) << 24);
+    }
+ }
+-#endif /* BC_TABLES_BUFFER */
++#endif /* packed BC7 decoder */
+ #endif
+ 
+ /* ------------------------------------------------------------------ BC6H */
+@@ -1778,76 +1779,196 @@ uvec4 astc_from_bc1(uvec4 blk, int off, bool rgba)
+    return astc_pack(b);
+ }
+ 
+-int astc_q24_unq(int v)
++/* Q24 has twelve levels 0,11,...,121 and their reflections about 127.5.
++ * The low bit selects the reflection, bits 1:2 the quotient, and the
++ * trit the remainder. Keep the reconstruction for scoring the fit. */
++int astc_q24_near(int x, out int value)
+ {
+-   const int A = (v & 1) != 0 ? 0x1ff : 0;
+-   const int t = (v >> 1) & 3;
+-   const int B = t | (t << 2) | (t << 7);
+-   const int T = ((v >> 3) * 44 + B) ^ A;
+-   return (A & 0x80) | (T >> 2);
++   x = clamp(x, 0, 255);
++   const int k = min((min(x, 255 - x) + 5) / 11, 11);
++   value = x > 127 ? 255 - 11 * k : 11 * k;
++   return ((k % 3) << 3) | ((k / 3) << 1) | int(x > 127);
+ }
+ 
+-int astc_q24_near(int x)
++int astc_bc23_norm2(ivec4 d)
+ {
+-   x = clamp(x, 0, 255);
+-   if (x <= 127) {
+-      const int k = min((x + 5) / 11, 11);
+-      return ((k % 3) << 3) | ((k / 3) * 2);
+-   }
+-   const int k = min((255 - x + 5) / 11, 11);
+-   return ((k % 3) << 3) | ((k / 3) * 2) | 1;
++   return d.r * d.r + d.g * d.g + d.b * d.b + d.a * d.a;
+ }
+ 
+-int astc_ep2p_get(ivec4 a0, ivec4 a1, ivec4 b0, ivec4 b1, int k)
++int astc_bc23_sum(ivec3 c)
+ {
+-   const ivec4 e = (k < 8) ? (((k & 1) != 0) ? a1 : a0) : (((k & 1) != 0) ? b1 : b0);
+-   return e[(k >> 1) & 3];
++   return c.r + c.g + c.b;
+ }
+ 
+-void astc_fit_q24_pair(ivec4 p0, ivec4 p1, out ivec4 out_q0, out ivec4 out_q1,
+-                       out int out_w0, out int out_w1, out int out_err)
++/* Return a CEM-ordered pair and its two 3-bit weights, first texel low. */
++int astc_fit_q24_pair(ivec4 p0, ivec4 p1, bool ramp, out ivec4 q0, out ivec4 q1, out uint weights)
+ {
+-   out_err = 1 << 30;
+-   out_q0 = ivec4(0);
+-   out_q1 = ivec4(0);
+-   out_w0 = 0;
+-   out_w1 = 7;
+-   for (int sw = 0; sw < 2; sw++) {
+-      const ivec4 a = sw == 0 ? p0 : p1;
+-      const ivec4 b = sw == 0 ? p1 : p0;
+-      ivec4 qa, Ea;
++   int best = 1 << 30;
++   uint qa = 0u, qb = 0u;
++   weights = 0u;
++   /* Weight 7 hits the endpoints in either orientation. Only test the
++    * reverse orientation for 6 and 5. Keep each candidate in two words. */
++   for (int i = 0; i < 5 && best != 0; i++) {
++      const bool reverse = i >= 3;
++      const int qi = reverse ? 9 - i : 7 - i;
++      const int w = astc_w_unq(8, qi);
++      uint ca = 0u, cb = 0u;
++      int err = 0, order = 0;
+       for (int c = 0; c < 4; c++) {
+-         qa[c] = astc_q24_near(a[c]);
+-         Ea[c] = astc_q24_unq(qa[c]);
++         const int a = reverse ? p1[c] : p0[c];
++         const int b = reverse ? p0[c] : p1[c];
++         int ea, eb;
++         ca |= uint(astc_q24_near(a, ea)) << (8 * c);
++         const int base = (64 - w) * ea;
++         const int num = max(0, 64 * b - base + (w >> 1));
++         /* ceil(2^20 / w) gives exact division for num < 2^14, w <= 64. */
++         const int inv = qi == 7 ? 16384 : qi == 6 ? 19066 : 22796;
++         cb |= uint(astc_q24_near((num * inv) >> 20, eb)) << (8 * c);
++         const int da = ea - a;
++         const int db = (((base + w * eb) * 257 + 32) >> 14) - b;
++         err += da * da + db * db;
++         if (c != 3)
++            order += ea - eb;
+       }
+-      for (int qi = 7; qi >= 5; qi--) {
+-         const int w = astc_w_unq(8, qi);
+-         ivec4 qb;
+-         int err = 0;
+-         for (int c = 0; c < 4; c++) {
+-            const int tgt = (64 * b[c] - (64 - w) * Ea[c] + (w >> 1)) / w;
+-            qb[c] = astc_q24_near(tgt);
+-            const int Eb = astc_q24_unq(qb[c]);
+-            const int dec_b = ((Ea[c] * 257 * (64 - w) + Eb * 257 * w + 32) >> 6) >> 8;
+-            const int da = Ea[c] - a[c];
+-            const int db = dec_b - b[c];
+-            err += da * da + db * db;
+-         }
+-         if (err < out_err) {
+-            out_err = err;
+-            out_q0 = qa;
+-            out_q1 = qb;
+-            out_w0 = sw == 0 ? 0 : qi;
+-            out_w1 = sw == 0 ? qi : 0;
+-         }
++      if (err < best) {
++         best = err;
++         qa = order > 0 ? cb : ca;
++         qb = order > 0 ? ca : cb;
++         weights = (reverse ? uint(qi) : uint(qi) << 3) ^ (order > 0 ? 63u : 0u);
++      }
++   }
++
++   /* The eight BC3 levels for 255..0 divide by 36 to give weights
++    * 0..7. With exact flat RGB, this alternative costs at most 1 LSB
++    * per texel (pair error <= 2), even for two interior weights. */
++   if (ramp && best > 4) {
++      const int w0 = p0.a / 36, w1 = p1.a / 36;
++      const int d0 = ((65535 * astc_w_unq(8, w0) + 32) >> 14) - p0.a;
++      const int d1 = ((65535 * astc_w_unq(8, w1) + 32) >> 14) - p1.a;
++      ivec3 q, decoded;
++      for (int c = 0; c < 3; c++)
++         q[c] = astc_q24_near(p0[c], decoded[c]);
++      if (decoded == p0.rgb) {
++         q0 = ivec4(q, 0);
++         q1 = ivec4(q, 1);
++         weights = uint(w0 | (w1 << 3));
++         return d0 * d0 + d1 * d1;
+       }
+    }
++   for (int c = 0; c < 4; c++) {
++      q0[c] = astc_byte(qa, c);
++      q1[c] = astc_byte(qb, c);
++   }
++   return best;
++}
++
++/* One full Q24 ISE group: 5 x 3 low bits interleaved with 2,2,1,2,1 trit bits. */
++uint astc_q24_group(int a, int b, int c, int d, int e)
++{
++   const int index = (a >> 3) + 3 * (b >> 3) + 9 * (c >> 3) + 27 * (d >> 3) + 81 * (e >> 3);
++   const uint t = uint(astc_trit_enc_at(index));
++   return uint(a & 7) | (uint(b & 7) << 5) | (uint(c & 7) << 10) |
++          (uint(d & 7) << 14) | (uint(e & 7) << 19) |
++          ((t & 3u) << 3) | ((t & 12u) << 6) | ((t & 16u) << 9) |
++          ((t & 96u) << 12) | ((t & 128u) << 15);
++}
++
++uvec4 astc_bc23_q24(bool horiz, ivec4 a, ivec4 b, ivec4 c, ivec4 d, uint wa, uint wb)
++{
++   /* Seed 28 puts the first two columns in partition 0. Seed 17 puts
++    * the first two rows in partition 1. Repeat along the constant axis. */
++   uint w;
++   if (horiz) {
++      w = (wa | (wb << 6)) * 0x1001u;
++   } else {
++      w = ((wb & 7u) | ((wb & 56u) << 3) | ((wa & 7u) << 12) | ((wa & 56u) << 15)) * 9u;
++   }
++
++   uvec4 o = uvec4((horiz ? 0x013u | (28u << 13) : 0x15fu | (17u << 13)) |
++                   (1u << 11) | (12u << 25), 0u, 0u, bitfieldReverse(w));
++   astc_put(o, 29, 23, astc_q24_group(a.r, b.r, a.g, b.g, a.b));
++   astc_put(o, 52, 23, astc_q24_group(b.b, a.a, b.a, c.r, d.r));
++   astc_put(o, 75, 23, astc_q24_group(c.g, d.g, c.b, d.b, c.a));
++   /* A single trit encodes as itself. */
++   astc_put(o, 98, 5, uint(d.a));
++   return o;
+ }
+ 
+-/* BC2/BC3 -> ASTC 4x4: compare 1-partition dual-plane (0x442, 48-level endpoints, 4 RGB + 4 alpha
+- * weights) against 6 canonical 2-partition single-plane candidates (0x042, 16-level endpoints,
+- * 4 RGBA weights per partition -> up to 8 distinct alpha levels across the block) and, for
+- * axis-aligned gradients, a 2-partition 4x2/2x4 weight grid (w_levels=8, 24-level endpoints). */
++uint astc_bc23_rgb(ivec3 c)
++{
++   return uint(c.r | (c.g << 8) | (c.b << 16));
++}
++
++ivec4 astc_bc23_pixel(uvec4 rgb, uint idx, uvec4 alpha, int t)
++{
++   const uint c = rgb[(idx >> (2 * t)) & 3u];
++   return ivec4(int(c & 255u), int((c >> 8) & 255u), int(c >> 16), astc_byte(alpha[t >> 2], t));
++}
++
++/* One bit per texel in the low bit of its two-bit weight field. For an
++ * axis-aligned gradient remove all equal copies in this partition at once.
++ * Visiting the first occurrence preserves the farthest-point tie break. */
++ivec4 astc_bc23_farthest(uvec4 rgb, uint idx, uvec4 alpha, uint bits, uint copies, int keep, ivec4 ref)
++{
++   ivec4 farthest = ref;
++   int maxd = -1;
++   while (bits != 0u) {
++      const int shift = findLSB(bits);
++      bits &= ~(copies << (shift & keep));
++      const ivec4 tx = astc_bc23_pixel(rgb, idx, alpha, shift >> 1);
++      const int d = astc_bc23_norm2(tx - ref);
++      if (d > maxd) {
++         maxd = d;
++         farthest = tx;
++      }
++   }
++   return farthest;
++}
++
++/* Fit a Q16 partition. Decode its palette once, outside the texel loop.
++ * Store interleaved endpoint nibbles so a winning pair costs one register. */
++int astc_bc23_partition(uvec4 rgb, uint idx, uvec4 alpha, uint bits, uint copies, int keep,
++                        int limit, out uint ep, out uint weights)
++{
++   const ivec4 ref = astc_bc23_pixel(rgb, idx, alpha, findLSB(bits) >> 1);
++   const ivec4 a = astc_bc23_farthest(rgb, idx, alpha, bits, copies, keep, ref);
++   const ivec4 b = astc_bc23_farthest(rgb, idx, alpha, bits, copies, keep, a);
++   const ivec4 q0 = (a + 8) / 17;
++   const ivec4 q1 = (b + 8) / 17;
++   const ivec4 e0 = q0 * 17;
++   const ivec4 e3 = q1 * 17;
++   const ivec4 e1 = ((43 * e0 + 21 * e3) * 257 + 32) >> 14;
++   const ivec4 e2 = ((21 * e0 + 43 * e3) * 257 + 32) >> 14;
++
++   const bool flip = astc_bc23_sum(q0.rgb) > astc_bc23_sum(q1.rgb);
++   const uvec4 pairs = uvec4(flip ? q1 + 16 * q0 : q0 + 16 * q1);
++   ep = pairs.r | (pairs.g << 8) | (pairs.b << 16) | (pairs.a << 24);
++
++   weights = 0u;
++   int err = 0;
++   uint todo = bits;
++   while (todo != 0u) {
++      const int shift = findLSB(todo);
++      const uint group = todo & (copies << (shift & keep));
++      todo ^= group;
++      const ivec4 tx = astc_bc23_pixel(rgb, idx, alpha, shift >> 1);
++      /* Include the weight in the low bits to prefer smaller weights on ties. */
++      const int lo = min(4 * astc_bc23_norm2(e0 - tx), 4 * astc_bc23_norm2(e1 - tx) + 1);
++      const int hi = min(4 * astc_bc23_norm2(e2 - tx) + 2, 4 * astc_bc23_norm2(e3 - tx) + 3);
++      const int best = min(lo, hi);
++      err += (best >> 2) * bitCount(group);
++      if (err >= limit)
++         break;
++      weights |= uint(best & 3) * group;
++   }
++
++   if (flip)
++      weights ^= 3u * bits;
++   return err;
++}
++
++/* BC2/BC3 -> ASTC 4x4. Keep the dual-plane, six Q16 masks and axial Q24
++ * candidates in their original priority order. */
+ uvec4 astc_from_bc23(uvec4 blk, bool bc3)
+ {
+    int pal[8] = int[](0, 0, 0, 0, 0, 0, 0, 0);
+@@ -1874,6 +1995,10 @@ uvec4 astc_from_bc23(uvec4 blk, bool bc3)
+    b.dual = 1;
+    b.cem = 12;
+    b.ep_range = 48;
++   /* Retain the palette and packed alpha rows instead of 16 RGBA texels. */
++   const uvec4 rgb = uvec4(astc_bc23_rgb(e0), astc_bc23_rgb(e1),
++                           astc_bc23_rgb(cpal[2]), astc_bc23_rgb(cpal[3]));
++   uvec4 alpha = uvec4(0u);
+    int amin = 255, amax = 0;
+    for (int t = 0; t < 16; t++) {
+       const uint ci = (idx >> uint(2 * t)) & 3u;
+@@ -1881,8 +2006,7 @@ uvec4 astc_from_bc23(uvec4 blk, bool bc3)
+       const int a = bc3 ? pal[bc_bits(blk, 16 + 3 * t, 3)] : int(bc_bits(blk, 4 * t, 4)) * 17;
+       amin = min(amin, a);
+       amax = max(amax, a);
+-      const ivec3 rgb = cpal[ci];
+-      bc_px[t >> 2][t & 3] = uint(rgb.r) | (uint(rgb.g) << 8) | (uint(rgb.b) << 16) | (uint(a) << 24);
++      alpha[t >> 2] |= uint(a) << (8 * (t & 3));
+    }
+    if (amin == amax) {
+       /* One alpha value: no second plane, so 8-bit endpoints and the colours exact. */
+@@ -1905,7 +2029,7 @@ uvec4 astc_from_bc23(uvec4 blk, bool bc3)
+    b.e1.a = astc_ep_near(48, amax);
+    const int A0 = astc_ep_unq(48, b.e0.a) * 257, A1 = astc_ep_unq(48, b.e1.a) * 257;
+    for (int t = 0; t < 16; t++) {
+-      const int a = bc_px_get(t).a;
++      const int a = astc_byte(alpha[t >> 2], t);
+       int best = 0, bd = 1 << 30;
+       for (int q = 0; q < 4; q++) {
+          const int w = astc_w_unq(4, q);
+@@ -1927,7 +2051,7 @@ uvec4 astc_from_bc23(uvec4 blk, bool bc3)
+    }
+    int best_err = 0;
+    for (int t = 0; t < 16; t++) {
+-      const ivec4 tx = bc_px_get(t);
++      const ivec4 tx = astc_bc23_pixel(rgb, idx, alpha, t);
+       const int w_rgb = astc_w_unq(4, astc_w_get(b, t * 2));
+       const int w_a = astc_w_unq(4, astc_w_get(b, t * 2 + 1));
+       for (int c = 0; c < 4; c++) {
+@@ -1938,191 +2062,80 @@ uvec4 astc_from_bc23(uvec4 blk, bool bc3)
+       }
+    }
+ 
+-   if (best_err <= 64)
+-      return astc_pack(b);
++   uvec4 result = astc_pack(b);
+ 
+-   /* Try 6 exact ASTC 4x4 2-partition masks (top/bot, left/right, even/odd rows, even/odd cols,
+-    * and both diagonals), single-plane mode 0x042 (4 weight levels, 4-bit endpoints 0..15). */
+-   const uint seeds[6] = uint[6](17u, 28u, 694u, 195u, 107u, 116u);
+-   const uint masks[6] = uint[6](0x00ffu, 0xccccu, 0x0f0fu, 0x5555u, 0x0137u, 0x7310u);
+-   bool use_2p = false;
+-   uint best_seed = 0u, best_mask = 0u, best_w32 = 0u;
+-   ivec4 best_q0_0 = ivec4(0), best_q1_0 = ivec4(0), best_q0_1 = ivec4(0), best_q1_1 = ivec4(0);
++   /* Distinct 565 endpoints differ by at least four in some channel,
++    * so the four rounded palette colours are distinct unless e0 == e1. */
++   const uint colors = e0 == e1 ? 0u : idx;
++   const bool horiz = alpha == uvec4(alpha.x) && colors == (colors & 255u) * 0x01010101u;
++   const bool vert = alpha == (alpha & 255u) * 0x01010101u &&
++                     colors == (colors & 0x03030303u) * 0x55u;
+ 
+-   for (int k = 0; k < 6; k++) {
+-      const uint mask = masks[k];
+-      ivec4 q0[2], q1[2];
+-      uint w32 = 0u;
+-      int err = 0;
+-
+-      for (int p = 0; p < 2; p++) {
+-         int s0 = -1;
+-         for (int t = 0; t < 16; t++) {
+-            if ((((mask >> uint(t)) & 1u) != 0u) == (p == 1)) { s0 = t; break; }
+-         }
+-         const ivec4 ref0 = bc_px_get(s0);
+-         int s1 = s0, maxd = -1;
+-         for (int t = 0; t < 16; t++) {
+-            if ((((mask >> uint(t)) & 1u) != 0u) != (p == 1)) continue;
+-            const ivec4 diff = bc_px_get(t) - ref0;
+-            const int d2 = diff.r * diff.r + diff.g * diff.g + diff.b * diff.b + diff.a * diff.a;
+-            if (d2 > maxd) { maxd = d2; s1 = t; }
+-         }
+-         const ivec4 ref1 = bc_px_get(s1);
+-         int s2 = s1; maxd = -1;
+-         for (int t = 0; t < 16; t++) {
+-            if ((((mask >> uint(t)) & 1u) != 0u) != (p == 1)) continue;
+-            const ivec4 diff = bc_px_get(t) - ref1;
+-            const int d2 = diff.r * diff.r + diff.g * diff.g + diff.b * diff.b + diff.a * diff.a;
+-            if (d2 > maxd) { maxd = d2; s2 = t; }
+-         }
+-         const ivec4 p0 = ref1, p1 = bc_px_get(s2);
+-         q0[p] = (p0 * 15 + 127) / 255;
+-         q1[p] = (p1 * 15 + 127) / 255;
+-         const ivec4 E0 = q0[p] * 17 * 257;
+-         const ivec4 E1 = q1[p] * 17 * 257;
+-
+-         for (int t = 0; t < 16; t++) {
+-            if ((((mask >> uint(t)) & 1u) != 0u) != (p == 1)) continue;
+-            const ivec4 tx = bc_px_get(t);
+-            int bw = 0, berr = 1 << 30;
+-            for (int q = 0; q < 4; q++) {
+-               const int w = astc_w_unq(4, q);
+-               int d2 = 0;
+-               for (int c = 0; c < 4; c++) {
+-                  const int v = ((E0[c] * (64 - w) + E1[c] * w + 32) >> 6) >> 8;
+-                  const int d = v - tx[c];
+-                  d2 += d * d;
+-               }
+-               if (d2 < berr) { berr = d2; bw = q; }
+-            }
+-            err += berr;
+-            w32 |= uint(bw) << uint(2 * t);
+-         }
+-      }
++   /* Axial errors repeat four times. Keep searching if a single
++    * channel could still be three levels off (4 * 3^2). */
++   const bool ramp = (horiz || vert) && bc3 && (blk.x & 65535u) == 255u &&
++                     colors == (colors & 3u) * 0x55555555u;
++   if (best_err <= 64 && (!ramp || best_err < 36))
++      return result;
+ 
+-      if (err < best_err) {
+-         best_err = err;
+-         use_2p = true;
+-         best_seed = seeds[k];
+-         best_mask = mask;
+-         best_w32 = w32;
+-         best_q0_0 = q0[0]; best_q1_0 = q1[0];
+-         best_q0_1 = q0[1]; best_q1_1 = q1[1];
+-      }
+-   }
++   /* Weight bit offset = 8*y + 2*x. Keep only x or y when broadcasting. */
++   const uint copies = horiz ? 0x01010101u : vert ? 0x55u : 1u;
++   const int keep = horiz ? 6 : vert ? 24 : 30;
+ 
+-   /* For axis-aligned gradients where 4-bit endpoints still leave > 48 squared error, try a
+-    * 2-partition 4x2 (horizontal) or 2x4 (vertical) weight grid with 8 weight levels (24 weight
+-    * bits -> 75 endpoint bits -> range 24 endpoints, <= 1 LSB error on 8-step BC3 gradients). */
+-   if (best_err > 48) {
+-      const bool horiz = (bc_px[0] == bc_px[1]) && (bc_px[0] == bc_px[2]) && (bc_px[0] == bc_px[3]);
+-      const bool vert = !horiz &&
+-                        (bc_px[0].x == bc_px[0].y && bc_px[0].x == bc_px[0].z && bc_px[0].x == bc_px[0].w) &&
+-                        (bc_px[1].x == bc_px[1].y && bc_px[1].x == bc_px[1].z && bc_px[1].x == bc_px[1].w) &&
+-                        (bc_px[2].x == bc_px[2].y && bc_px[2].x == bc_px[2].z && bc_px[2].x == bc_px[2].w) &&
+-                        (bc_px[3].x == bc_px[3].y && bc_px[3].x == bc_px[3].z && bc_px[3].x == bc_px[3].w);
+-      if (horiz || vert) {
+-         const ivec4 c0 = bc_px_get(0);
+-         const ivec4 c1 = bc_px_get(horiz ? 1 : 4);
+-         const ivec4 c2 = bc_px_get(horiz ? 2 : 8);
+-         const ivec4 c3 = bc_px_get(horiz ? 3 : 12);
+-         /* horiz: seed 28 (mask 0xcccc -> p0=cols 0,1; p1=cols 2,3).
+-          * vert:  seed 17 (mask 0x00ff -> p1=rows 0,1; p0=rows 2,3). */
+-         ivec4 qa0, qb0, qa1, qb1;
+-         int wa0, wb0, wa1, wb1, e0_24, e1_24;
+-         if (horiz) {
+-            astc_fit_q24_pair(c0, c1, qa0, qb0, wa0, wb0, e0_24);
+-            astc_fit_q24_pair(c2, c3, qa1, qb1, wa1, wb1, e1_24);
+-         } else {
+-            astc_fit_q24_pair(c2, c3, qa0, qb0, wa0, wb0, e0_24);
+-            astc_fit_q24_pair(c0, c1, qa1, qb1, wa1, wb1, e1_24);
+-         }
+-         if (4 * (e0_24 + e1_24) < best_err) {
+-            const int s0a = astc_q24_unq(qa0.r) + astc_q24_unq(qa0.g) + astc_q24_unq(qa0.b);
+-            const int s0b = astc_q24_unq(qb0.r) + astc_q24_unq(qb0.g) + astc_q24_unq(qb0.b);
+-            if (s0a > s0b) {
+-               const ivec4 tmp = qa0; qa0 = qb0; qb0 = tmp;
+-               wa0 ^= 7; wb0 ^= 7;
+-            }
+-            const int s1a = astc_q24_unq(qa1.r) + astc_q24_unq(qa1.g) + astc_q24_unq(qa1.b);
+-            const int s1b = astc_q24_unq(qb1.r) + astc_q24_unq(qb1.g) + astc_q24_unq(qb1.b);
+-            if (s1a > s1b) {
+-               const ivec4 tmp = qa1; qa1 = qb1; qb1 = tmp;
+-               wa1 ^= 7; wb1 ^= 7;
+-            }
+-            uvec4 o = uvec4(0u);
+-            astc_put(o, 0, 11, horiz ? 0x013u : 0x15fu);
+-            astc_put(o, 11, 2, 1u);
+-            astc_put(o, 13, 10, horiz ? 28u : 17u);
+-            astc_put(o, 23, 6, 12u << 2);
+-            int pos = 29;
+-            for (int g = 0; g < 16; g += 5) {
+-               const int n = min(16 - g, 5);
+-               int tv = 0;
+-               for (int i = n - 1; i >= 0; i--)
+-                  tv = tv * 3 + (astc_ep2p_get(qa0, qb0, qa1, qb1, g + i) >> 3);
+-               const uint T = uint(astc_trit_enc_at(tv));
+-               for (int i = 0; i < n; i++) {
+-                  const uint tlo = (0x75420u >> uint(4 * i)) & 15u;
+-                  const uint tn = (0x12122u >> uint(4 * i)) & 15u;
+-                  astc_put(o, pos, 3, uint(astc_ep2p_get(qa0, qb0, qa1, qb1, g + i) & 7));
+-                  astc_put(o, pos + 3, int(tn), (T >> tlo) & ((1u << tn) - 1u));
+-                  pos += 3 + int(tn);
+-               }
+-            }
+-            uint w24 = 0u;
+-            if (horiz) {
+-               w24 = uint(wa0) | (uint(wb0) << 3) | (uint(wa1) << 6) | (uint(wb1) << 9) |
+-                     (uint(wa0) << 12) | (uint(wb0) << 15) | (uint(wa1) << 18) | (uint(wb1) << 21);
+-            } else {
+-               w24 = uint(wa1) | (uint(wa1) << 3) | (uint(wb1) << 6) | (uint(wb1) << 9) |
+-                     (uint(wa0) << 12) | (uint(wa0) << 15) | (uint(wb0) << 18) | (uint(wb0) << 21);
+-            }
+-            o.w |= bitfieldReverse(w24);
+-            return o;
++   /* Masks expanded into weight lanes. Alternate the two partitions so
++    * there is just one copy of the fitting loop and one live endpoint word. */
++   const uint seeds[6] = uint[6](17u, 28u, 694u, 195u, 107u, 116u);
++   const uint masks[6] = uint[6](0x00005555u, 0x50505050u, 0x00550055u,
++                                 0x11111111u, 0x00010515u, 0x15050100u);
++   uint ep0 = 0u, w0 = 0u;
++   int err0 = 0;
++   for (int k = 0; k < 12 && best_err != 0; k++) {
++      const bool second = (k & 1) != 0;
++      const uint mask = masks[k >> 1] ^ (second ? 0u : 0x55555555u);
++      uint ep, w;
++      const int err = astc_bc23_partition(rgb, idx, alpha, mask, copies, keep,
++                                          best_err - (second ? err0 : 0), ep, w);
++      if (!second) {
++         if (err >= best_err) {
++            k++; /* The other partition cannot reduce the error. */
++            continue;
+          }
++         err0 = err;
++         ep0 = ep;
++         w0 = w;
++      } else if (err0 + err < best_err) {
++         best_err = err0 + err;
++         result = uvec4(0x042u | (1u << 11) | (seeds[k >> 1] << 13) | (12u << 25),
++                        0u, 0u, bitfieldReverse(w0 | w));
++         astc_put(result, 29, 32, ep0);
++         astc_put(result, 61, 32, ep);
+       }
+    }
+ 
+-   if (!use_2p)
+-      return astc_pack(b);
+-
+-   /* Enforce CEM 12 blue-contraction order (sum3(e1) >= sum3(e0)) per partition. */
+-   if (best_q0_0.r + best_q0_0.g + best_q0_0.b > best_q1_0.r + best_q1_0.g + best_q1_0.b) {
+-      const ivec4 tmp = best_q0_0; best_q0_0 = best_q1_0; best_q1_0 = tmp;
+-      for (int t = 0; t < 16; t++)
+-         if (((best_mask >> uint(t)) & 1u) == 0u)
+-            best_w32 ^= 3u << uint(2 * t);
+-   }
+-   if (best_q0_1.r + best_q0_1.g + best_q0_1.b > best_q1_1.r + best_q1_1.g + best_q1_1.b) {
+-      const ivec4 tmp = best_q0_1; best_q0_1 = best_q1_1; best_q1_1 = tmp;
+-      for (int t = 0; t < 16; t++)
+-         if (((best_mask >> uint(t)) & 1u) != 0u)
+-            best_w32 ^= 3u << uint(2 * t);
++   if ((best_err > 48 || ramp) && (horiz || vert)) {
++      const int stride = horiz ? 1 : 4;
++      const int first = horiz ? 0 : 8;
++      const int second = horiz ? 2 : 0;
++      ivec4 qa0, qb0, qa1, qb1;
++      uint wa, wb;
++      const int fit0 = astc_fit_q24_pair(astc_bc23_pixel(rgb, idx, alpha, first),
++                                         astc_bc23_pixel(rgb, idx, alpha, first + stride),
++                                         ramp, qa0, qb0, wa);
++      if (4 * fit0 < best_err) {
++         const int fit1 = astc_fit_q24_pair(astc_bc23_pixel(rgb, idx, alpha, second),
++                                            astc_bc23_pixel(rgb, idx, alpha, second + stride),
++                                            ramp, qa1, qb1, wb);
++         if (4 * (fit0 + fit1) < best_err)
++            return astc_bc23_q24(horiz, qa0, qb0, qa1, qb1, wa, wb);
++      }
+    }
+-
+-   uvec4 o = uvec4(0u);
+-   astc_put(o, 0, 11, 0x042u);
+-   astc_put(o, 11, 2, 1u);
+-   astc_put(o, 13, 10, best_seed);
+-   astc_put(o, 23, 6, 12u << 2);
+-   astc_put(o, 29, 4, uint(best_q0_0.r)); astc_put(o, 33, 4, uint(best_q1_0.r));
+-   astc_put(o, 37, 4, uint(best_q0_0.g)); astc_put(o, 41, 4, uint(best_q1_0.g));
+-   astc_put(o, 45, 4, uint(best_q0_0.b)); astc_put(o, 49, 4, uint(best_q1_0.b));
+-   astc_put(o, 53, 4, uint(best_q0_0.a)); astc_put(o, 57, 4, uint(best_q1_0.a));
+-   astc_put(o, 61, 4, uint(best_q0_1.r)); astc_put(o, 65, 4, uint(best_q1_1.r));
+-   astc_put(o, 69, 4, uint(best_q0_1.g)); astc_put(o, 73, 4, uint(best_q1_1.g));
+-   astc_put(o, 77, 4, uint(best_q0_1.b)); astc_put(o, 81, 4, uint(best_q1_1.b));
+-   astc_put(o, 85, 4, uint(best_q0_1.a)); astc_put(o, 89, 4, uint(best_q1_1.a));
+-   o.w |= bitfieldReverse(best_w32);
+-   return o;
++   return result;
+ }
+ 
+ /* Decoded texels (BC7, in bc_px): CEM 8 with 8 weight levels when opaque; with alpha, dual-plane
+  * CEM 12 (alpha on its own weights) or single-plane CEM 12 with 8-bit endpoints, whichever fits
+  * better. */
+-void astc_fit_weights(inout AstcBlk b)
++int astc_fit_weights(inout AstcBlk b)
+ {
+    ivec4 E0, E1;
+    for (int c = 0; c < 3; c++) {
+@@ -2131,6 +2144,7 @@ void astc_fit_weights(inout AstcBlk b)
+    }
+    E0.a = b.cem == 12 ? astc_ep_unq(b.ep_range, b.e0.a) : 255;
+    E1.a = b.cem == 12 ? astc_ep_unq(b.ep_range, b.e1.a) : 255;
++   int err = 0;
+    for (int t = 0; t < 16; t++) {
+       const ivec4 tx = bc_px_get(t);
+       for (int pl = 0; pl < (b.dual != 0 ? 2 : 1); pl++) {
+@@ -2150,31 +2164,21 @@ void astc_fit_weights(inout AstcBlk b)
+             }
+          }
+          astc_w_set(b, b.dual != 0 ? t * 2 + pl : t, best);
++         /* Only CEM 12 compares candidates. Score the selected weight now,
++          * using the 16-bit interpolation required for the error metric. */
++         if (b.cem == 12) {
++            const int w = astc_w_unq(b.w_levels, best);
++            for (int c = 0; c < 4; c++) {
++               if (b.dual != 0 && ((c == b.ccs) != (pl == 1)))
++                  continue;
++               const int v = ((E0[c] * (64 - w) + E1[c] * w) * 257 + 32) >> 14;
++               const int d = v - tx[c];
++               err += d * d;
++            }
++         }
+       }
+    }
+-}
+-
+-int astc_fit_err(AstcBlk b)
+-{
+-   ivec4 E0, E1;
+-   for (int c = 0; c < 3; c++) {
+-      E0[c] = astc_ep_unq(b.ep_range, b.e0[c]);
+-      E1[c] = astc_ep_unq(b.ep_range, b.e1[c]);
+-   }
+-   E0.a = b.cem == 12 ? astc_ep_unq(b.ep_range, b.e0.a) : 255;
+-   E1.a = b.cem == 12 ? astc_ep_unq(b.ep_range, b.e1.a) : 255;
+-   int e = 0;
+-   for (int t = 0; t < 16; t++) {
+-      const ivec4 tx = bc_px_get(t);
+-      for (int c = 0; c < 4; c++) {
+-         const int wi = b.dual != 0 ? astc_w_get(b, t * 2 + (c == b.ccs ? 1 : 0)) : astc_w_get(b, t);
+-         const int w = astc_w_unq(b.w_levels, wi);
+-         const int v = (E0[c] * 257 * (64 - w) + E1[c] * 257 * w + 32) >> 6;
+-         const int d = (v >> 8) - tx[c];
+-         e += d * d;
+-      }
+-   }
+-   return e;
++   return err;
+ }
+ 
+ uvec4 astc_from_texels()
+@@ -2193,7 +2197,8 @@ uvec4 astc_from_texels()
+       astc_fit_weights(b);
+       return astc_pack(b);
+    }
+-   AstcBlk best = astc_blk_init();
++   /* Keep only four words live across the second fit. */
++   uvec4 best = uvec4(0u);
+    int be = 1 << 30;
+    for (int dual = 0; dual < 2; dual++) {
+       AstcBlk b = astc_blk_init();
+@@ -2205,15 +2210,14 @@ uvec4 astc_from_texels()
+          b.e0[c] = astc_ep_near(b.ep_range, lo[c]);
+          b.e1[c] = astc_ep_near(b.ep_range, hi[c]);
+       }
+-      astc_order(b);
+-      astc_fit_weights(b);
+-      const int e = astc_fit_err(b);
++      /* Component-wise extrema stay ordered after Q48 rounding. */
++      const int e = astc_fit_weights(b);
+       if (e < be) {
+          be = e;
+-         best = b;
++         best = astc_pack(b);
+       }
+    }
+-   return astc_pack(best);
++   return best;
+ }
+ #endif
+ 
+@@ -2419,7 +2423,7 @@ float a7_quantise(inout A7 b, vec4 lo, vec4 hi, const bool score)
+       const float e0 = E0[c], dc = E1[c] - e0;
+       const float inv1 = dc != 0.0 ? top / dc : 0.0;
+       [[unroll]] for (int t = 0; t < 16; t++) {
+-         const float x = float(bc_px_get(t)[c]);
++         const float x = float(a7_byte(bc_px[t >> 2][t & 3], c));
+          const float q = floor(clamp((x - e0) * inv1, 0.0, top) + 0.5);
+          a7_w_set(b, 16 + t, int(q));
+          if (score) {
+@@ -2458,7 +2462,7 @@ void a7_ls(A7 b, inout vec4 lo, inout vec4 hi)
+       float a1 = 0.0, ab1 = 0.0, c1 = 0.0, y0 = 0.0, y1 = 0.0;
+       [[unroll]] for (int t = 0; t < 16; t++) {
+          const float w1 = float(a7_w_get(b, 16 + t)) * ws, w0 = 1.0 - w1;
+-         const float x = float(bc_px_get(t)[ch]);
++         const float x = float(a7_byte(bc_px[t >> 2][t & 3], ch));
+          a1 += w0 * w0;
+          ab1 += w0 * w1;
+          c1 += w1 * w1;
+@@ -2703,8 +2707,9 @@ uvec4 a7_encode()
+    a7_ends(a7_dir(all & ~(1 << ccs), r), dlo, dhi);
+    int cmin = 255, cmax = 0;
+    [[unroll]] for (int t = 0; t < 16; t++) {
+-      cmin = min(cmin, bc_px_get(t)[ccs]);
+-      cmax = max(cmax, bc_px_get(t)[ccs]);
++      const int v = a7_byte(bc_px[t >> 2][t & 3], ccs);
++      cmin = min(cmin, v);
++      cmax = max(cmax, v);
+    }
+    dlo[ccs] = float(cmin);
+    dhi[ccs] = float(cmax);
+diff --git a/src/compiler/spirv/vtn_alu.c b/src/compiler/spirv/vtn_alu.c
+index bf08306..29e38cc 100644
+--- a/src/compiler/spirv/vtn_alu.c
++++ b/src/compiler/spirv/vtn_alu.c
+@@ -519,10 +519,13 @@ handle_conversion_opts(struct vtn_builder *b, UNUSED struct vtn_value *val,
+ }
+ 
+ static bool
+-vtn_alu_op_mediump_16bit(struct vtn_builder *b, SpvOp opcode, struct vtn_value *dest_val)
++vtn_alu_op_mediump_16bit(struct vtn_builder *b, SpvOp opcode,
++                         struct vtn_value *dest_val,
++                         const struct glsl_type *dest_type)
+ {
+    if (!b->options->mediump_16bit_alu ||
+-       !vtn_has_decoration(b, dest_val, SpvDecorationRelaxedPrecision))
++       !vtn_has_decoration(b, dest_val, SpvDecorationRelaxedPrecision) ||
++       glsl_base_type_is_integer(glsl_get_base_type(dest_type)))
+       return false;
+ 
+    switch (opcode) {
+@@ -759,7 +762,7 @@ vtn_handle_alu(struct vtn_builder *b, SpvOp opcode,
+       return;
+    }
+ 
+-   bool mediump_16bit = vtn_alu_op_mediump_16bit(b, opcode, dest_val);
++   bool mediump_16bit = vtn_alu_op_mediump_16bit(b, opcode, dest_val, dest_type);
+ 
+    /* Collect the various SSA sources */
+    const unsigned num_inputs = count - 3;
+diff --git a/src/panfrost/compiler/bifrost/bi_lower_spill.c b/src/panfrost/compiler/bifrost/bi_lower_spill.c
+index c892f85..9b0a82a 100644
+--- a/src/panfrost/compiler/bifrost/bi_lower_spill.c
++++ b/src/panfrost/compiler/bifrost/bi_lower_spill.c
+@@ -171,6 +171,58 @@ assign_tls_locations(struct lower_spill_ctx *ctx, uint32_t tls_base)
+    }
+ }
+ 
++/* SSA spilling materializes constant phi inputs into private memory.
++ * Out-of-SSA can emit the same literal directly on the incoming edge.
++ * Restrict this to single-use scalar chains so both producers disappear.
++ */
++static void
++remat_phi_literals(bi_context *ctx, const uint32_t *sizes, void *memctx)
++{
++   bi_instr **defs = rzalloc_array(memctx, bi_instr *, ctx->ssa_alloc);
++   unsigned *uses = rzalloc_array(memctx, unsigned, ctx->ssa_alloc);
++   bi_index zero = bi_fau(BIR_FAU_IMMEDIATE, false);
++
++   bi_foreach_instr_global(ctx, I) {
++      bi_foreach_ssa_dest(I, d)
++         defs[I->dest[d].value] = I;
++      bi_foreach_ssa_src(I, s)
++         uses[I->src[s].value]++;
++   }
++
++   bi_foreach_block(ctx, block) {
++      bi_foreach_instr_in_block(block, I) {
++         if (I->op != BI_OPCODE_PHI)
++            break;
++         if (sizes[I->dest[0].value] != 1)
++            continue;
++
++         bi_foreach_ssa_src(I, s) {
++            bi_index src = I->src[s];
++            bi_instr *store = defs[src.value];
++            if (!src.memory || uses[src.value] != 1 || !store ||
++                store->op != BI_OPCODE_MEMMOV ||
++                !bi_is_value_equiv(src, store->dest[0]))
++               continue;
++
++            bi_index val = store->src[0];
++            if (val.type != BI_INDEX_NORMAL || val.memory || uses[val.value] != 1)
++               continue;
++
++            bi_instr *imm = defs[val.value];
++            if (!imm || imm->patch_imm_const_offset ||
++                imm->op != BI_OPCODE_IADD_IMM_I32 ||
++                !bi_is_value_equiv(imm->src[0], zero) ||
++                !bi_is_value_equiv(val, imm->dest[0]))
++               continue;
++
++            I->src[s] = bi_imm_u32(imm->index);
++            bi_remove_instruction(store);
++            bi_remove_instruction(imm);
++         }
++      }
++   }
++}
++
+ unsigned
+ bi_lower_spill(bi_context* ctx, uint32_t tls_base) {
+    void* memctx = ralloc_context(NULL);
+@@ -180,6 +232,8 @@ bi_lower_spill(bi_context* ctx, uint32_t tls_base) {
+    memset(tls_loc, 0xff, sizeof(uint32_t) * ctx->ssa_alloc);
+ 
+    bi_record_sizes(ctx, sizes);
++   if (ctx->arch == 12)
++      remat_phi_literals(ctx, sizes, memctx);
+ 
+    struct lower_spill_ctx lctx = {
+       .shader = ctx,
+diff --git a/src/panfrost/compiler/bifrost/bi_ra.c b/src/panfrost/compiler/bifrost/bi_ra.c
+index 605909e..51c65dc 100644
+--- a/src/panfrost/compiler/bifrost/bi_ra.c
++++ b/src/panfrost/compiler/bifrost/bi_ra.c
+@@ -1994,6 +1994,65 @@ bi_ra_lower(bi_context *ctx, unsigned first_reg)
+    squeeze_index(ctx);
+ }
+ 
++/* Vectorize runs of literal scratch initializers after SSA spilling.
++ * Only cross the immediate materializations themselves. The four stores
++ * must cover exactly one aligned TLS line with identical access flags.
++ */
++static void
++bi_pack_tls_literals(bi_context *ctx)
++{
++   bi_index zero = bi_fau(BIR_FAU_IMMEDIATE, false);
++
++   bi_foreach_block(ctx, block) {
++      bi_instr *stores[4], *imm = NULL;
++      unsigned n = 0;
++
++      bi_foreach_instr_in_block_safe(block, I) {
++         if (I->op == BI_OPCODE_IADD_IMM_I32 &&
++             bi_is_value_equiv(I->src[0], zero)) {
++            if (imm)
++               n = 0;
++            imm = I;
++            continue;
++         }
++
++         if (!imm || imm->patch_imm_const_offset ||
++             I->op != BI_OPCODE_STORE_I32 || I->seg != BI_SEG_TL ||
++             !bi_is_value_equiv(I->src[0], imm->dest[0]) ||
++             !bi_is_value_equiv(I->src[1], bi_tls_ptr(false)) ||
++             !bi_is_value_equiv(I->src[2], bi_tls_ptr(true))) {
++            imm = NULL;
++            n = 0;
++            continue;
++         }
++
++         imm = NULL;
++         if ((I->byte_offset & 15) == 0)
++            n = 0;
++         else if (!n || I->byte_offset != stores[n - 1]->byte_offset + 4 ||
++                  I->mem_access != stores[0]->mem_access) {
++            n = 0;
++            continue;
++         }
++
++         stores[n++] = I;
++         if (n == 4) {
++            bi_builder b = bi_init_builder(ctx, bi_before_instr(I));
++            bi_instr *vec = bi_collect_i32_to(&b, bi_temp(ctx), 4);
++            for (unsigned j = 0; j < 4; ++j)
++               vec->src[j] = stores[j]->src[0];
++
++            I->op = BI_OPCODE_STORE_I128;
++            I->src[0] = vec->dest[0];
++            I->byte_offset = stores[0]->byte_offset;
++            for (unsigned j = 0; j < 3; ++j)
++               bi_remove_instruction(stores[j]);
++            n = 0;
++         }
++      }
++   }
++}
++
+ #define BI_SPILL_HEADROOM             8
+ #define BI_SPILL_HEADROOM_HIGH_DEMAND 16
+ #define BI_SPILL_HIGH_DEMAND          128
+@@ -2036,13 +2095,20 @@ bi_register_allocate(bi_context *ctx)
+             UNREACHABLE("Blend shaders may not spill");
+ 
+          unsigned spill_to = regs_to_use;
++         /* Large private arrays can push demand above the high-demand
++          * threshold even when the extra headroom costs more spills than
++          * it saves. Keep the usual eight free registers for these shaders.
++          */
++         bool large_tls = ctx->arch == 12 && spill_count >= 4096;
+          if (regs_to_use == BI_MAX_REGS) {
+-            spill_to -= register_demand > BI_SPILL_HIGH_DEMAND
++            spill_to -= !large_tls && register_demand > BI_SPILL_HIGH_DEMAND
+                            ? BI_SPILL_HEADROOM_HIGH_DEMAND
+                            : BI_SPILL_HEADROOM;
+          }
+ 
+          bi_spill_ssa(ctx, spill_to);
++         if (ctx->arch == 12 && spill_count >= 16)
++            bi_pack_tls_literals(ctx);
+          spill_count += bi_lower_spill(ctx, spill_count);
+ 
+          /* By default, we use packed TLS addressing on Valhall.
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index 10d1063..5230169 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -4327,10 +4327,19 @@ gs_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw,
+ 
+    const bool indexed = draw->index.index_size != 0;
+    const bool indirect = draw->indirect.buffer_dev_addr != 0;
++   const unsigned isz = draw->index.index_size;
++   const struct panvk_physical_device *phys = to_panvk_physical_device(dev->vk.physical);
++   const bool pull =
++      mode == GS_EMULATION_XFB && phys->tess_pull && vs->gs.tess_pull &&
++      indexed && !indirect && !cmdbuf->state.gfx.xfb.active &&
++      (isz == 1 || isz == 2 || isz == 4) && !draw->index.restart_enable &&
++      draw->index.buffer_dev_addr && !(draw->index.buffer_dev_addr & (isz - 1)) &&
++      (uint64_t)draw->index.offset + draw->vertex.count <= draw->index.buffer_size / isz;
+    const uint32_t vpp = MAX2(gs->gs.input_verts_per_prim, 1);
+    const uint32_t max_vertices = PANVK_GS_INDIRECT_MAX_PRIMS * vpp + vpp;
+    uint32_t inst = draw->instance.count;
+-   uint32_t recs = indexed ? gs_index_records(cmdbuf, draw) : draw->vertex.count;
++   uint32_t recs = pull ? draw->vertex.count
++                        : (indexed ? gs_index_records(cmdbuf, draw) : draw->vertex.count);
+    uint32_t prims_per_instance = gs_prims_per_instance(draw, gs);
+    uint32_t in_prims = prims_per_instance * inst;
+    if (indirect) {
+@@ -4407,8 +4416,9 @@ gs_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw,
+    cmdbuf->state.gfx.sysvals.gs_io.pos = in_pos.gpu;
+    cmdbuf->state.gfx.sysvals.gs_io.general = in_gen.gpu;
+    cmdbuf->state.gfx.sysvals.gs_io.instance_stride = recs;
+-   cmdbuf->state.gfx.sysvals.gs_io.pull_size = 0;
+-   cmdbuf->state.gfx.sysvals.gs_io.pull_ib = 0;
++   cmdbuf->state.gfx.sysvals.gs_io.pull_size = pull ? isz : 0;
++   cmdbuf->state.gfx.sysvals.gs_io.pull_ib =
++      pull ? draw->index.buffer_dev_addr + (uint64_t)draw->index.offset * isz : 0;
+    if (prepare_descs(cmdbuf, draw) != VK_SUCCESS)
+       return;
+    if (indirect) {
+@@ -4492,16 +4502,17 @@ gs_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw,
+       .in_general_stride = vs->gs.rec_stride,
+       .out_general_stride = out_rec->gs.rec_stride,
+       .num_input_prims = in_prims,
+-      .index_buf = indexed ? draw->index.buffer_dev_addr +
+-                                (uint64_t)draw->index.offset * draw->index.index_size
+-                           : 0,
++      .index_buf = (indexed && !pull)
++                      ? draw->index.buffer_dev_addr +
++                           (uint64_t)draw->index.offset * draw->index.index_size
++                      : 0,
+       .indirect_cmd = indirect ? setup.gpu + offsetof(struct libpan_gs_indirect, out_cmd) : 0,
+       .vertex_dcd = indirect ? setup.gpu + offsetof(struct libpan_gs_indirect, dcd) : 0,
+       .index_min = indirect ? setup.gpu + offsetof(struct libpan_gs_indirect, zero) : 0,
+       .in_pos_desc = indirect ? setup.gpu + offsetof(struct libpan_gs_indirect, pos_desc) : 0,
+       .in_general_desc =
+          indirect ? setup.gpu + offsetof(struct libpan_gs_indirect, gen_desc) : 0,
+-      .index_size = draw->index.index_size,
++      .index_size = pull ? 0 : draw->index.index_size,
+       .topology = gs_topology(draw->prim),
+       .prims_per_instance = prims_per_instance,
+       .instance_stride = inst > 1 ? recs : 0,
+diff --git a/src/panfrost/vulkan/panvk_image.c b/src/panfrost/vulkan/panvk_image.c
+index 4fb35a8..fb05809 100644
+--- a/src/panfrost/vulkan/panvk_image.c
++++ b/src/panfrost/vulkan/panvk_image.c
+@@ -333,6 +333,59 @@ panvk_image_get_mod_from_list(struct panvk_image *image,
+    return DRM_FORMAT_MOD_INVALID;
+ }
+ 
++/* Lossless layout experiment for private single-sample FP16 render targets.
++ * Opt-in via PANVK_HDR_LAYOUT (default 0 = unchanged modifier selection).
++ */
++DEBUG_GET_ONCE_NUM_OPTION(hdr_layout, "PANVK_HDR_LAYOUT", 0)
++DEBUG_GET_ONCE_BOOL_OPTION(hdr_trace, "PANVK_HDR_TRACE", false)
++
++static uint64_t
++panvk_hdr_mod(struct panvk_image *image, const struct pan_image_usage *iusage,
++              uint64_t normal)
++{
++   const struct vk_image *vk = &image->vk;
++   if (vk->format != VK_FORMAT_R16G16B16A16_SFLOAT ||
++       vk->image_type != VK_IMAGE_TYPE_2D || vk->tiling != VK_IMAGE_TILING_OPTIMAL ||
++       (uint64_t)vk->extent.width * vk->extent.height < 1920u * 1080u ||
++       vk->samples != VK_SAMPLE_COUNT_1_BIT || vk->array_layers != 1 ||
++       vk->mip_levels != 1 || vk->create_flags || vk->external_handle_types ||
++       vk->compr_flags || iusage->wsi || !(iusage->bind & PAN_BIND_RENDER_TARGET) ||
++       !(iusage->bind & PAN_BIND_SAMPLER_VIEW) || iusage->host_copy ||
++       (iusage->bind & PAN_BIND_STORAGE_IMAGE))
++      return normal;
++
++   const struct panvk_physical_device *phys =
++      to_panvk_physical_device(vk->base.device->physical);
++   if (pan_arch(phys->kmod.dev->props.gpu_id) != 12)
++      return normal;
++
++   const int64_t mode = debug_get_option_hdr_layout();
++   const uint64_t base = DRM_FORMAT_MOD_ARM_AFBC(
++      AFBC_FORMAT_MOD_BLOCK_SIZE_16x16 | AFBC_FORMAT_MOD_SPARSE);
++   const uint64_t candidates[] = {
++      normal,
++      DRM_FORMAT_MOD_ARM_16X16_BLOCK_U_INTERLEAVED,
++      base | AFBC_FORMAT_MOD_TILED | AFBC_FORMAT_MOD_SC,
++      base | AFBC_FORMAT_MOD_YTR,
++      base,
++      base | AFBC_FORMAT_MOD_SPLIT,
++   };
++
++   uint64_t selected = normal;
++   if (mode > 0 && mode < (int64_t)ARRAY_SIZE(candidates) &&
++       drm_is_afbc(normal) &&
++       (mode != 2 || normal == (candidates[2] | AFBC_FORMAT_MOD_YTR)) &&
++       panvk_image_can_use_mod(image, iusage, candidates[mode], false))
++      selected = candidates[mode];
++
++   if (debug_get_option_hdr_trace())
++      fprintf(stderr, "panvk HDR %ux%u layout=%lld default=%#llx selected=%#llx\n",
++              vk->extent.width, vk->extent.height, (long long)mode,
++              (unsigned long long)normal, (unsigned long long)selected);
++
++   return selected;
++}
++
+ static uint64_t
+ panvk_image_get_mod(struct panvk_image *image,
+                     const VkImageCreateInfo *pCreateInfo)
+@@ -364,7 +417,8 @@ panvk_image_get_mod(struct panvk_image *image,
+       return DRM_FORMAT_MOD_LINEAR;
+ 
+    /* Without external dependencies, pick the best modifier that supports the image. */
+-   return panvk_image_get_mod_from_list(image, &iusage, NULL, 0);
++   const uint64_t normal = panvk_image_get_mod_from_list(image, &iusage, NULL, 0);
++   return panvk_hdr_mod(image, &iusage, normal);
+ }
+ 
+ static bool
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index ab0acff..21c0b11 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -610,7 +610,7 @@ panvk_physical_device_init(struct panvk_physical_device *device,
+    const char *model_name = device->model->name;
+    if (!strncmp(model_name, "Mali-", 5))
+       model_name += 5;
+-   snprintf(device->name, sizeof(device->name), "PanVK-%s MC%u", model_name, core_count);
++   snprintf(device->name, sizeof(device->name), "Mali-%s MC%u", model_name, core_count);
+ 
+    result = get_core_masks(device, instance);
+    if (result != VK_SUCCESS)
+@@ -653,7 +653,7 @@ panvk_physical_device_init(struct panvk_physical_device *device,
+    panvk_arch_dispatch(arch, get_physical_device_features, instance,
+                        device, &supported_features);
+ 
+-   mesa_logi("VegaVK v1.4 arch=%u rt_fix=%u sparse=%u lazy=%u bind_skip=%u placed=%u cached_coh=%u",
++   mesa_logi("VegaVK v1.4.1 arch=%u rt_fix=%u sparse=%u lazy=%u bind_skip=%u placed=%u cached_coh=%u",
+              arch, device->vega_rt_fix, supported_features.sparseBinding,
+              panvk_lazy_inval_enabled(), panvk_bind_skip_enabled(),
+              supported_features.memoryMapPlaced, (unsigned)device->kmod.dev->props.cached_coherent_bos);
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index e6e2621..792889d 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -1399,12 +1399,17 @@ v9_pull_vertex(nir_shader *nir)
+    nir_def *size = load_sysval(&b, graphics, 32, gs_io.pull_size);
+    nir_push_if(&b, nir_ine_imm(&b, ib, 0));
+    nir_def *addr = nir_iadd(&b, ib, nir_u2u64(&b, nir_imul(&b, raw, size)));
++   nir_push_if(&b, nir_ieq_imm(&b, size, 1));
++   nir_def *byte_idx = nir_u2u32(&b, nir_load_global(&b, 1, 8, addr, .align_mul = 1));
++   nir_push_else(&b, NULL);
+    nir_push_if(&b, nir_ieq_imm(&b, size, 2));
+    nir_def *short_idx = nir_u2u32(&b, nir_load_global(&b, 1, 16, addr, .align_mul = 2));
+    nir_push_else(&b, NULL);
+    nir_def *long_idx = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+    nir_pop_if(&b, NULL);
+-   nir_def *idx = nir_if_phi(&b, short_idx, long_idx);
++   nir_def *wide_idx = nir_if_phi(&b, short_idx, long_idx);
++   nir_pop_if(&b, NULL);
++   nir_def *idx = nir_if_phi(&b, byte_idx, wide_idx);
+    nir_pop_if(&b, NULL);
+    nir_def *vertex = nir_if_phi(&b, idx, raw);
+    nir_progress(true, impl, nir_metadata_none);
+@@ -2787,8 +2792,11 @@ panvk_compile_shader(struct panvk_device *dev,
+          if ((info->next_stage_mask & (VK_SHADER_STAGE_GEOMETRY_BIT |
+                                        VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT)) ||
+              v == PANVK_VS_VARIANT_POLY_REC) {
+-            variant->gs.tess_pull = phys_dev->tess_pull && !vs_app_writes_mem &&
+-                                    (info->next_stage_mask & VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT);
++            variant->gs.tess_pull =
++               phys_dev->tess_pull &&
++               ((!vs_app_writes_mem &&
++                 (info->next_stage_mask & VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT)) ||
++                (v == PANVK_VS_VARIANT_POLY_REC && vs_writes_mem));
+             v9_lower_vs_for_gs(nir, variant);
+             struct pan_compile_inputs gs_inputs = inputs;
+             gs_inputs.no_idvs = true;
+diff --git a/src/util/os_misc.c b/src/util/os_misc.c
+index ce03004..55d8bed 100644
+--- a/src/util/os_misc.c
++++ b/src/util/os_misc.c
+@@ -57,6 +57,7 @@
+ 
+ #if DETECT_OS_ANDROID
+ #  define LOG_TAG "MESA"
++#  include <pthread.h>
+ #  include <unistd.h>
+ #  include <android/log.h>
+ #  include <sys/system_properties.h>
+@@ -224,10 +225,35 @@ static struct {
+ } os_android_option_cache[OS_ANDROID_OPTION_CACHE_SIZE];
+ static unsigned os_android_option_cache_count;
+ static simple_mtx_t os_android_option_cache_mtx = SIMPLE_MTX_INITIALIZER;
++static simple_mtx_t options_tbl_mtx;
++
++static void
++os_option_atfork_prepare(void)
++{
++   simple_mtx_lock(&options_tbl_mtx);
++   simple_mtx_lock(&os_android_option_cache_mtx);
++}
++
++static void
++os_option_atfork_unlock(void)
++{
++   simple_mtx_unlock(&os_android_option_cache_mtx);
++   simple_mtx_unlock(&options_tbl_mtx);
++}
++
++static void
++os_option_register_atfork(void)
++{
++   pthread_atfork(os_option_atfork_prepare, os_option_atfork_unlock,
++                  os_option_atfork_unlock);
++}
++
++static util_once_flag os_option_atfork_once = UTIL_ONCE_FLAG_INIT;
+ 
+ static const char *
+ os_get_android_option(const char *name)
+ {
++   util_call_once(&os_option_atfork_once, os_option_register_atfork);
+    const char *ret;
+    simple_mtx_lock(&os_android_option_cache_mtx);
+    for (unsigned i = 0; i < os_android_option_cache_count; i++) {
+@@ -349,6 +375,9 @@ options_tbl_fini(void)
+ const char *
+ os_get_option_cached(const char *name)
+ {
++#if DETECT_OS_ANDROID
++   util_call_once(&os_option_atfork_once, os_option_register_atfork);
++#endif
+    const char *opt = NULL;
+    simple_mtx_lock(&options_tbl_mtx);
+    if (options_tbl_exited) {
+diff --git a/src/util/u_queue.c b/src/util/u_queue.c
+index 29cd154..6646f81 100644
+--- a/src/util/u_queue.c
++++ b/src/util/u_queue.c
+@@ -443,6 +443,9 @@ util_queue_init(struct util_queue *queue,
+    queue->num_threads = 1;
+    queue->max_jobs = max_jobs;
+    queue->global_data = global_data;
++#if DETECT_OS_POSIX
++   queue->pid = getpid();
++#endif
+ 
+    (void) mtx_init(&queue->lock, mtx_plain);
+ 
+@@ -504,6 +507,15 @@ util_queue_kill_threads(struct util_queue *queue, unsigned keep_num_threads,
+       return;
+    }
+ 
++#if DETECT_OS_POSIX
++   if (queue->pid && queue->pid != getpid()) {
++      queue->num_threads = keep_num_threads;
++      if (!locked)
++         mtx_unlock(&queue->lock);
++      return;
++   }
++#endif
++
+    unsigned old_num_threads = queue->num_threads;
+    /* Setting num_threads is what causes the threads to terminate.
+     * Then cnd_broadcast wakes them up and they will exit their function.
+@@ -571,6 +583,16 @@ util_queue_add_job_locked(struct util_queue *queue,
+       return;
+    }
+ 
++#if DETECT_OS_POSIX
++   if (queue->pid && queue->pid != getpid()) {
++      if (!locked)
++         mtx_unlock(&queue->lock);
++      if (cleanup)
++         cleanup(job, queue->global_data, -1);
++      return;
++   }
++#endif
++
+    if (fence)
+       util_queue_fence_reset(fence);
+ 
+@@ -711,6 +733,13 @@ util_queue_finish(struct util_queue *queue)
+       return;
+    }
+ 
++#if DETECT_OS_POSIX
++   if (queue->pid && queue->pid != getpid()) {
++      mtx_unlock(&queue->lock);
++      return;
++   }
++#endif
++
+    /* We need to disable adding new threads in util_queue_add_job because
+     * the finish operation requires a fixed number of threads.
+     *
+diff --git a/src/util/u_queue.h b/src/util/u_queue.h
+index 067b841..f75d507 100644
+--- a/src/util/u_queue.h
++++ b/src/util/u_queue.h
+@@ -42,7 +42,12 @@
+ #include "util/macros.h"
+ #include "util/os_time.h"
+ #include "util/u_atomic.h"
++#include "util/detect_os.h"
+ #include "util/u_thread.h"
++#if DETECT_OS_POSIX
++#include <sys/types.h>
++#include <unistd.h>
++#endif
+ 
+ #ifdef __cplusplus
+ extern "C" {
+@@ -242,6 +247,10 @@ struct util_queue {
+    struct util_queue_job *jobs;
+    void *global_data;
+ 
++#if DETECT_OS_POSIX
++   pid_t pid;
++#endif
++
+    /* for cleanup at exit(), protected by exit_mutex */
+    struct list_head head;
+ };

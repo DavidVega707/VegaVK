@@ -2,6 +2,15 @@
 
 All notable changes to **VegaVK** (`Mali-G720 MC7` / `MT6899` / `mali_kbase` r49).
 
+## `v1.4.1` — 2026-12-27
+
+Mesa 27.0-devel Universal CSF (`v10–v14`), based on `v1.4` (`f9c7a76`). C-only build, Vulkan `1.4.363`, `16 KiB` aligned. See [`docs/v1.4.1_release_notes.md`](docs/v1.4.1_release_notes.md).
+
+- Fixed `vkd3d_heap` fork deadlocks (`util_queue` pid guard + `pthread_atfork` in `os_misc.c`), `shader_arith` (`subgroup_size_control`, keep integer `RelaxedPrecision` 32-bit), `draw_params` (8-bit + indexed `vs_writes_memory` pulling), and `deviceName` (`Mali-<model> MC<n>`).
+- Optimized `BC2/BC3 -> ASTC` (`0` TLS, `0` spills, `BC3` `71.1 -> 18.6 ms`), `BC7 -> ASTC` (`0` TLS, `0` spills, `BC7_SRGB` `28.6 -> 12.2 ms`), and Valhall v12 C compiler `rc9` (`bi_ra.c` / `bi_lower_spill.c`: `STORE_I128` TLS literal packing, phi literal remat, 8-reg headroom on large TLS).
+- `bc_perf` total `gpu_ms` `4,539.2 -> 3,201.2 ms` (`-29.5%`), final `gpu_map_KiB` `149,180 -> 34,400 KiB` (`-114.8 MiB`).
+- Added opt-in `PANVK_HDR_LAYOUT` (default `0`). Kept `PANVK_BC_LAZY_POST=0` default.
+
 ## `v1.4` — 2026-12-27
 
 Mesa 27.0-devel Universal CSF (`v10–v14`), [`f9c7a76`](https://github.com/DavidVega707/mali-panvk/tree/v1.4). C-only build, Vulkan `1.4.363`, `16 KiB` aligned. See [`docs/v1.4_release_notes.md`](docs/v1.4_release_notes.md).

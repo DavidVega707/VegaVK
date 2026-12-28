@@ -5,13 +5,13 @@
 **Mesa 27.0-devel PanVK driver for Arm Mali Valhall / CSF (`v10–v14`)**  
 *POCO X7 Pro · Mali-G720 MC7 · MT6899 · Android 17 · `mali_kbase` r49*
 
-[![Latest Release](docs/badges/release-v1.4.svg)](https://github.com/DavidVega707/VegaVK/releases/tag/v1.4)
-[![Vulkan](docs/badges/vulkan-1.4.363.svg)](docs/v1.4_release_notes.md)
+[![Latest Release](docs/badges/release-v1.4.1.svg)](https://github.com/DavidVega707/VegaVK/releases/tag/v1.4.1)
+[![Vulkan](docs/badges/vulkan-1.4.363.svg)](docs/v1.4.1_release_notes.md)
 [![Mesa](docs/badges/mesa-27.0-devel.svg)](https://github.com/DavidVega707/mali-panvk)
 [![License: MIT](docs/badges/license-MIT.svg)](LICENSE)
 
-[**Download v1.4**](https://github.com/DavidVega707/VegaVK/releases/tag/v1.4) ·
-[**Release Notes**](docs/v1.4_release_notes.md) ·
+[**Download v1.4.1**](https://github.com/DavidVega707/VegaVK/releases/tag/v1.4.1) ·
+[**Release Notes**](docs/v1.4.1_release_notes.md) ·
 [**Changelog**](CHANGELOG.md) ·
 [**Patches**](patches/README.md) ·
 [**Source**](https://github.com/DavidVega707/mali-panvk)
@@ -24,9 +24,9 @@
 
 | File | Vulkan | Page align | Source |
 | :--- | :---: | :---: | :--- |
-| [`VegaVK-v1.4-Universal-CSF.zip`](https://github.com/DavidVega707/VegaVK/releases/download/v1.4/VegaVK-v1.4-Universal-CSF.zip) | `1.4.363` | `16 KiB` | [`v1.4`](https://github.com/DavidVega707/mali-panvk/tree/v1.4) |
+| [`VegaVK-v1.4.1-Universal-CSF.zip`](https://github.com/DavidVega707/VegaVK/releases/download/v1.4.1/VegaVK-v1.4.1-Universal-CSF.zip) | `1.4.363` | `16 KiB` | [`v1.4.1`](https://github.com/DavidVega707/mali-panvk/tree/v1.4.1) |
 
-Older release: [`v1.3.0`](docs/v1.3.0_release_notes.md).
+Older releases: [`v1.4`](docs/v1.4_release_notes.md), [`v1.3.0`](docs/v1.3.0_release_notes.md).
 
 ## GPUs
 
@@ -40,13 +40,17 @@ Older release: [`v1.3.0`](docs/v1.3.0_release_notes.md).
 
 JM GPUs (`v6–v9`: G31, G51, G52, G72, G76, G57, G68, G77, G78) aren't targeted here; use `faux123 v2.0.0` or `malisx2` on those.
 
-## What changed in v1.4
+## What changed in v1.4.1
 
-- Enabled tessellation scratch and indexed pull (`ER2`): VS records dropped from `393,417` to `219` in Elden Ring outdoors (`3.7–3.8` -> `8.2–8.5 fps`).
-- Coherent pools (`type 3`, `ACE-Lite`), `PANVK_TLS_SPARSE=1`, `PANVK_LAZY_INVAL=1`, per-layer CRC invalidate, `BC -> ASTC 4x4`.
-- `PANVK_BC_LAZY_POST=0` by default to avoid brief block glitches; set `=1` for ~5% more FPS.
-- Optional sync flags (off by default): `PANVK_KBASE_PUMP_TRYLOCK`, `PANVK_KBASE_FAST_WAIT`, `PANVK_FAST_SUBMIT`.
+- Fixed `vkd3d_heap` fork deadlocks (`util_queue` pid guard + `pthread_atfork` for Android option cache).
+- Fixed `shader_arith` (`subgroup_size_control`) by keeping integer `RelaxedPrecision` ops 32-bit.
+- Fixed `draw_params` by extending vertex pulling to 8-bit indices and indexed `vs_writes_memory`.
+- Changed `deviceName` from `PanVK-<model> MC<n>` to `Mali-<model> MC<n>`.
+- Optimized `BC2/BC3 -> ASTC` (`0` TLS, `0` spills, `~3.8x` faster `BC3`), `BC7 -> ASTC` (`0` TLS, `0` spills), and Valhall v12 C compiler `rc9` (`ASTC7` spills `1,577` -> `577`, waits `-51.2%`).
+- Added opt-in `PANVK_HDR_LAYOUT` (default `0`). Safe default `PANVK_BC_LAZY_POST=0`.
 - Built with C only (no Kraid/Rust).
+
+Full details: [`docs/v1.4.1_release_notes.md`](docs/v1.4.1_release_notes.md).
 
 ## Results
 
@@ -64,13 +68,13 @@ Full details: [`docs/v1.4_release_notes.md`](docs/v1.4_release_notes.md).
 
 ## Install
 
-Download `VegaVK-v1.4-Universal-CSF.zip` from [Releases](https://github.com/DavidVega707/VegaVK/releases/tag/v1.4), import it without unzipping in your emulator's GPU driver settings, select it, and restart the app.
+Download `VegaVK-v1.4.1-Universal-CSF.zip` from [Releases](https://github.com/DavidVega707/VegaVK/releases/tag/v1.4.1), import it without unzipping in your emulator's GPU driver settings, select it, and restart the app.
 
 ## Checksums
 
 ```text
-2466903754941c82cb70eb1c6ead9844d9e32b4e5fc0b769f657ae437ca376a9  VegaVK-v1.4-Universal-CSF.zip
-52794ab092876670ab9b391257d116a5330c4dca6974ea2505a5b0fb38ea42c7  libvulkan_panfrost.so
+2be3a865872b4d729f2897fb26de6d1504ee3569c9686ee0e96c8e95b08f3201  VegaVK-v1.4.1-Universal-CSF.zip
+c97cc82afe0b655acdc98d7c9845e16a6081ec6926e4822f4b02a5ffc87a5d7a  libvulkan_panfrost.so
 ```
 
 ## Repo layout
@@ -81,6 +85,7 @@ VegaVK/
 ├── CHANGELOG.md
 ├── SHA256SUMS.txt
 ├── docs/
+│   ├── v1.4.1_release_notes.md
 │   ├── v1.4_release_notes.md
 │   ├── v1.3.0_release_notes.md
 │   ├── hardware/
@@ -96,7 +101,8 @@ VegaVK/
 │   ├── v1.2.6/
 │   ├── v1.2.7/
 │   ├── v1.3.0/
-│   └── v1.4/
+│   ├── v1.4/
+│   └── v1.4.1/
 ├── probes/
 │   └── v1.3.0/
 └── scripts/
