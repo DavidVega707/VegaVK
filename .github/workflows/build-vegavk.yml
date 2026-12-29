@@ -226,11 +226,11 @@ jobs:
             -Dpanfrost-rust=false
           ninja -C mesa-src/build-host -j"$(nproc)" \
             src/compiler/clc/mesa_clc \
-            src/compiler/clc/vtn_bindgen2 \
+            src/compiler/spirv/vtn_bindgen2 \
             src/panfrost/clc/panfrost_compile
           mkdir -p mesa-src/build-host/bin
           cp mesa-src/build-host/src/compiler/clc/mesa_clc mesa-src/build-host/bin/mesa_clc
-          cp mesa-src/build-host/src/compiler/clc/vtn_bindgen2 mesa-src/build-host/bin/vtn_bindgen2
+          cp mesa-src/build-host/src/compiler/spirv/vtn_bindgen2 mesa-src/build-host/bin/vtn_bindgen2
           cp mesa-src/build-host/src/panfrost/clc/panfrost_compile mesa-src/build-host/bin/panfrost_compile
 
       - name: Generate Android ARM64 Meson cross-file
