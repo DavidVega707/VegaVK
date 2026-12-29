@@ -1,0 +1,1727 @@
+diff --git a/src/panfrost/compiler/bifrost/bifrost_compile.c b/src/panfrost/compiler/bifrost/bifrost_compile.c
+index 8f1cf46..2628000 100644
+--- a/src/panfrost/compiler/bifrost/bifrost_compile.c
++++ b/src/panfrost/compiler/bifrost/bifrost_compile.c
+@@ -982,6 +982,11 @@ bi_emit_load(bi_builder *b, nir_intrinsic_instr *instr, enum bi_seg seg,
+ 
+    bi_instr *I = bi_load_to(b, bits, dest, addr_lo, addr_hi, seg, offset);
+    I->mem_access = mem_access;
++   if (b->shader->arch >= 10 && seg == BI_SEG_NONE) {
++      enum gl_access_qualifier access = nir_intrinsic_access(instr);
++      I->reorderable_load = !(access & (ACCESS_VOLATILE | ACCESS_COHERENT)) &&
++                            (access & (ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE));
++   }
+    bi_emit_cached_split(b, dest, bits);
+ }
+ 
+@@ -4239,6 +4244,30 @@ bi_lower_branch(bi_context *ctx, bi_block *block)
+    }
+ }
+ 
++static bool
++bi_nir_has_discard(const nir_shader *nir)
++{
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++            const nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
++            switch (intrin->intrinsic) {
++            case nir_intrinsic_demote:
++            case nir_intrinsic_demote_if:
++            case nir_intrinsic_terminate:
++            case nir_intrinsic_terminate_if:
++               return true;
++            default:
++               break;
++            }
++         }
++      }
++   }
++   return false;
++}
++
+ static void
+ bi_pack_clauses(bi_context *ctx, struct util_dynarray *binary, unsigned offset)
+ {
+@@ -4588,6 +4617,15 @@ bi_compile_variant_nir(nir_shader *nir,
+    if (ctx->arch >= 13)
+       va_gather_hsr_info(ctx, pinfo);
+ 
++   /* On Valhall v12, dead OpKill/demote branches (e.g. specialized
++    * alpha_func == 0) may be removed by dead_cf after the last
++    * nir_shader_gather_info(), leaving uses_discard stale and disabling
++    * Early-ZS / FPK for opaque fragment shaders.
++    */
++   if (ctx->arch >= 10 && ctx->stage == MESA_SHADER_FRAGMENT &&
++       ctx->nir->info.fs.uses_discard && !bi_nir_has_discard(ctx->nir))
++      ctx->nir->info.fs.uses_discard = false;
++
+    /* update info struct */
+    pan_shader_update_info(pinfo, ctx->nir, ctx->arch);
+ 
+diff --git a/src/panfrost/compiler/bifrost/compiler.h b/src/panfrost/compiler/bifrost/compiler.h
+index b617877..8b80622 100644
+--- a/src/panfrost/compiler/bifrost/compiler.h
++++ b/src/panfrost/compiler/bifrost/compiler.h
+@@ -720,6 +720,7 @@ typedef struct {
+          enum bi_seg seg;       /* LOAD, STORE, SEG_ADD, SEG_SUB */
+          enum va_memory_access mem_access; /* LOAD, STORE, LD_CVT, ST_CVT */
+          bool preserve_null;    /* SEG_ADD, SEG_SUB */
++         bool reorderable_load; /* Non-volatile global load, Valhall v12 */
+          enum bi_extend extend; /* LOAD, IMUL */
+       };
+ 
+diff --git a/src/panfrost/compiler/bifrost/valhall/va_insert_flow.c b/src/panfrost/compiler/bifrost/valhall/va_insert_flow.c
+index e369f59..639151c 100644
+--- a/src/panfrost/compiler/bifrost/valhall/va_insert_flow.c
++++ b/src/panfrost/compiler/bifrost/valhall/va_insert_flow.c
+@@ -162,11 +162,20 @@ bi_depend_on_writers(struct bi_scoreboard_state *st, uint64_t regmask)
+    return slots;
+ }
+ 
++static bool
++va_reorderable_global(const bi_context *ctx, const bi_instr *I)
++{
++   return ctx->arch >= 10 &&
++          bi_get_opcode_props(I)->message == BIFROST_MESSAGE_LOAD &&
++          I->seg == BI_SEG_NONE && I->reorderable_load;
++}
++
+ /* Sets the dependencies for a given clause, updating the model */
+ 
+ static void
+ bi_set_dependencies(const bi_context *ctx, bi_instr *I,
+-                    struct bi_scoreboard_state *st, bool *tls_reads_only)
++                    struct bi_scoreboard_state *st, bool *reads_only,
++                    int *next_store)
+ {
+    /* Depend on writers to handle read-after-write and write-after-write
+     * dependencies. Write-after-read dependencies are handled in the hardware
+@@ -182,25 +191,38 @@ bi_set_dependencies(const bi_context *ctx, bi_instr *I,
+          I->flow |= bi_pop_slot(st, slot);
+    }
+ 
+-   /* TLS is private to the invocation. Two reads cannot conflict, even
+-    * at the same address. The first read drains all previous memory slots,
+-    * so subsequent reads in this block can overlap. bi_push_instr still
+-    * records every outstanding slot for the next store, atomic or barrier.
+-    * Register hazards were handled independently above.
++   /* Start each group by draining prior memory operations. In addition
++    * to private TLS reads, v12 may overlap NIR-proven read-only loads.
++    * Keep tracking every slot for stores, atomics and barriers. Register
++    * hazards have already been handled independently.
+     */
+    if (bi_is_memory_access(I)) {
+-      bool tls_read = ctx->arch >= 10 &&
+-                      bi_get_opcode_props(I)->message == BIFROST_MESSAGE_LOAD &&
+-                      I->seg == BI_SEG_TL;
++      bool read = ctx->arch >= 10 &&
++                  bi_get_opcode_props(I)->message == BIFROST_MESSAGE_LOAD &&
++                  (I->seg == BI_SEG_TL || va_reorderable_global(ctx, I));
+ 
+-      if (!tls_read || !*tls_reads_only) {
++      /* Consecutive aligned TLS lines are disjoint and invocation-private.
++       * Only group fixed-base full lines. Any different memory operation
++       * drains the group; never reuse a pending slot within a group.
++       */
++      bool line = ctx->arch >= 10 && I->op == BI_OPCODE_STORE_I128 &&
++                  I->seg == BI_SEG_TL && I->byte_offset >= 0 &&
++                  I->byte_offset <= 0x7ff0 && !(I->byte_offset & 15) &&
++                  bi_is_value_equiv(I->src[1], bi_fau(BIR_FAU_TLS_PTR, false)) &&
++                  bi_is_value_equiv(I->src[2], bi_fau(BIR_FAU_TLS_PTR, true));
++      bool append = line && I->byte_offset == *next_store &&
++                    !(st->memory & BITFIELD_BIT(I->slot));
++      *next_store = line ? I->byte_offset + 16 : -1;
++
++      if (!append && (!read || !*reads_only)) {
+          u_foreach_bit(slot, st->memory)
+             I->flow |= bi_pop_slot(st, slot);
+       }
+ 
+-      *tls_reads_only = tls_read;
++      *reads_only = read;
+    } else if (bi_is_scheduling_barrier(I)) {
+-      *tls_reads_only = false;
++      *reads_only = false;
++      *next_store = -1;
+    }
+ 
+    /* We need to wait for all general slots before a barrier. The reason is
+@@ -247,21 +269,24 @@ scoreboard_block_update(bi_context *ctx, bi_block *blk)
+    struct bi_scoreboard_state state = blk->scoreboard_in;
+ 
+    /* Incoming memory slots have unknown access types, even on backedges. */
+-   bool tls_reads_only = false;
++   bool reads_only = false;
++   int next_store = -1;
+ 
+    bi_foreach_instr_in_block(blk, I) {
+       /* Drain grouped reads before leaving the block. Here the wait can
+        * merge with the preceding instruction. At the beginning of a
+-       * successor it might need a standalone NOP instead.
++       * successor it might need a standalone NOP instead. Avoid waiting
++       * directly on a global load just to merge a wait before a branch.
+        */
+-      if (tls_reads_only && I->op != BI_OPCODE_NOP &&
++      if (reads_only && I->op != BI_OPCODE_NOP &&
+           I->link.next == &blk->instructions &&
+-          bi_num_successors(blk) && util_bitcount(state.memory) > 1) {
++          bi_num_successors(blk) && util_bitcount(state.memory) > 1 &&
++          !va_reorderable_global(ctx, bi_prev_op(I))) {
+          u_foreach_bit(slot, state.memory)
+             I->flow |= bi_pop_slot(&state, slot);
+       }
+ 
+-      bi_set_dependencies(ctx, I, &state, &tls_reads_only);
++      bi_set_dependencies(ctx, I, &state, &reads_only, &next_store);
+       bi_push_instr(&state, I);
+    }
+ 
+@@ -530,6 +555,85 @@ va_insert_flow_control_nops(bi_context *ctx)
+       bi_flow(ctx, bi_before_block(start), VA_FLOW_DISCARD);
+ }
+ 
++/* Do not move PC-relative calculations or instructions using implicit
++ * state. The only message we allow to move is a final texture request.
++ */
++static bool
++va_can_fill_gap(bi_instr *I)
++{
++   if (I->flow || I->nr_dests != 1 || I->dest[0].type != BI_INDEX_REGISTER ||
++       I->op == BI_OPCODE_NOP || I->op == BI_OPCODE_LD_GCLK_U64 ||
++       bi_is_branch(I) || bi_side_effects(I))
++      return false;
++
++   bi_foreach_src(I, s) {
++      if (bi_is_equiv(I->src[s], bi_fau(BIR_FAU_PROGRAM_COUNTER, false)))
++         return false;
++   }
++
++   return I->op == BI_OPCODE_TEX_SINGLE ||
++          (bi_get_opcode_props(I)->message == BIFROST_MESSAGE_LOAD &&
++           I->seg == BI_SEG_UBO && I->op != BI_OPCODE_LD_GCLK_U64) ||
++          (!bi_get_opcode_props(I)->message && !bi_instr_uses_helpers(I));
++}
++
++/* After RA, move independent work ahead of the first use or overwrite
++ * of a load result. No new registers, no changes to message order.
++ * Compute slots, dependencies and last-use markings on the new order.
++ */
++static void
++va_hide_latency(bi_block *block, bi_instr *msg)
++{
++   const uint64_t pending = bi_write_mask(msg);
++   uint64_t reads = 0, writes = 0;
++   bi_instr *first = NULL;
++   bi_instr *I = bi_next_op(msg);
++
++   bool msg_is_ubo = (bi_get_opcode_props(msg)->message == BIFROST_MESSAGE_LOAD &&
++                      msg->seg == BI_SEG_UBO);
++   unsigned moved = 0;
++   bool crossed_non_ubo_msg = false;
++   for (unsigned n = 0; n < 24 && &I->link != &block->instructions; ++n) {
++      if (!va_can_fill_gap(I))
++         break;
++
++      bool i_is_msg = bi_get_opcode_props(I)->message != BIFROST_MESSAGE_NONE;
++      bool i_is_ubo = (bi_get_opcode_props(I)->message == BIFROST_MESSAGE_LOAD &&
++                       I->seg == BI_SEG_UBO);
++      bi_instr *next = bi_next_op(I);
++      uint64_t r = bi_read_mask(I), w = bi_write_mask(I);
++      if (!first && ((r | w) & pending))
++         first = I;
++
++      /* A moved instruction crosses only the instructions left behind.
++       * Track their full physical register ranges for RAW, WAW and WAR.
++       * Only hoist a UBO load past other instructions when all crossed
++       * instructions are non-memory or UBO reads (never across stores/atomics).
++       */
++      if (first) {
++         bool can_move = !((r | w) & (pending | writes)) && !(w & reads);
++         if (i_is_msg && (!i_is_ubo || !msg_is_ubo || crossed_non_ubo_msg))
++            can_move = false;
++         if (can_move) {
++            bi_remove_instruction(I);
++            list_addtail(&I->link, &first->link);
++            if (++moved >= 8)
++               break;
++         } else {
++            reads |= r;
++            writes |= w;
++            if (i_is_msg && !i_is_ubo)
++               crossed_non_ubo_msg = true;
++         }
++      }
++
++      if (i_is_msg && !(i_is_ubo && msg_is_ubo))
++         break;
++
++      I = next;
++   }
++}
++
+ /*
+  * Assign slots to all asynchronous instructions. A few special instructions
+  * require specific slots. For the rest, we assign slots in a round-robin
+@@ -540,6 +644,20 @@ va_insert_flow_control_nops(bi_context *ctx)
+ void
+ va_assign_slots(bi_context *ctx)
+ {
++   if (ctx->arch >= 10 && !(bifrost_debug & (BIFROST_DBG_NOSB |
++                                             BIFROST_DBG_NOSCHED |
++                                             BIFROST_DBG_NOOPT))) {
++      bi_foreach_block(ctx, block) {
++         bi_foreach_instr_in_block(block, I) {
++            if (I->op == BI_OPCODE_TEX_SINGLE ||
++                (bi_get_opcode_props(I)->message == BIFROST_MESSAGE_LOAD &&
++                 I->op != BI_OPCODE_LD_GCLK_U64 && I->nr_dests == 1 &&
++                 I->dest[0].type == BI_INDEX_REGISTER))
++               va_hide_latency(block, I);
++         }
++      }
++   }
++
+    unsigned counter = 0;
+ 
+    bi_foreach_instr_global(ctx, I) {
+diff --git a/src/panfrost/compiler/bifrost/valhall/va_optimize.c b/src/panfrost/compiler/bifrost/valhall/va_optimize.c
+index 617bc32..a71a542 100644
+--- a/src/panfrost/compiler/bifrost/valhall/va_optimize.c
++++ b/src/panfrost/compiler/bifrost/valhall/va_optimize.c
+@@ -346,6 +346,551 @@ va_propagate_replicate_wide(bi_context *ctx, bi_instr **lut, bi_instr *I)
+    return progress;
+ }
+ 
++
++/* Valhall v12-only exact 32-bit bitwise/shift/address peepholes.
++ * Every rewrite is exact modulo 2^32 for all uint32_t inputs.
++ */
++static bool
++va_src_clean_i32(bi_index s)
++{
++   return !s.neg && !s.abs && s.swizzle == BI_SWIZZLE_H01;
++}
++
++static bool
++va_src_is_const_u32(bi_index s, uint32_t *out)
++{
++   if (s.type != BI_INDEX_CONSTANT || s.abs)
++      return false;
++   uint32_t v = bi_apply_swizzle(s.value, s.swizzle);
++   if (s.neg)
++      v = ~v;
++   *out = v;
++   return true;
++}
++
++static bi_index
++va_shift_imm(uint32_t sh)
++{
++   bi_index s = bi_imm_u32(sh);
++   s.swizzle = BI_SWIZZLE_B0000;
++   return s;
++}
++
++static bool
++va_src_is_shift_u32(bi_index s, uint32_t *out)
++{
++   if (s.type != BI_INDEX_CONSTANT || s.abs || s.neg)
++      return false;
++   if (s.swizzle == BI_SWIZZLE_H01) {
++      if (s.value >= 32)
++         return false;
++      *out = s.value;
++      return true;
++   }
++   unsigned chan = s.swizzle - BI_SWIZZLE_B0000;
++   if (chan >= 4)
++      return false;
++   uint32_t v = (s.value >> (8 * chan)) & 0xffu;
++   if (v >= 32)
++      return false;
++   *out = v;
++   return true;
++}
++
++static bi_instr *
++va_lut_get(bi_instr *const *lut, unsigned lut_cap, bi_index s)
++{
++   if (!bi_is_ssa(s) || s.value >= lut_cap)
++      return NULL;
++   return lut[s.value];
++}
++
++static void
++va_lut_set(bi_instr **lut, unsigned lut_cap, bi_index d, bi_instr *ins)
++{
++   if (bi_is_ssa(d) && d.value < lut_cap)
++      lut[d.value] = ins;
++}
++
++/* Match pure bitwise NOT: LSHIFT_OR.i32 dst, 0, ~x, any_shift. */
++static bool
++va_match_not_i32(const bi_instr *I, bi_index *out_x)
++{
++   if (!I || I->op != BI_OPCODE_LSHIFT_OR_I32 || I->not_result)
++      return false;
++   if (!bi_is_zero(I->src[0]) || !I->src[1].neg || I->src[1].abs)
++      return false;
++   if (I->src[1].swizzle != BI_SWIZZLE_H01)
++      return false;
++   if (I->src[1].type != BI_INDEX_NORMAL && I->src[1].type != BI_INDEX_CONSTANT)
++      return false;
++   bi_index x = I->src[1];
++   x.neg = false;
++   *out_x = x;
++   return true;
++}
++
++/* Match logical left shift: (x << k), 0 <= k < 32. */
++static bool
++va_match_lshift_i32(const bi_instr *I, bi_index *out_x, uint32_t *out_k)
++{
++   if (!I || I->op != BI_OPCODE_LSHIFT_OR_I32 || I->not_result)
++      return false;
++   if (!bi_is_zero(I->src[1]) || I->src[1].neg)
++      return false;
++   if (!va_src_clean_i32(I->src[0]) || !va_src_is_shift_u32(I->src[2], out_k))
++      return false;
++   *out_x = I->src[0];
++   return true;
++}
++
++/* Match logical right shift: (x >> k), 0 <= k < 32. */
++static bool
++va_match_rshift_u32(const bi_instr *I, bi_index *out_x, uint32_t *out_k)
++{
++   if (!I || I->op != BI_OPCODE_RSHIFT_OR_I32 || I->not_result || I->arithmetic)
++      return false;
++   if (!bi_is_zero(I->src[1]) || I->src[1].neg)
++      return false;
++   if (!va_src_clean_i32(I->src[0]) || !va_src_is_shift_u32(I->src[2], out_k))
++      return false;
++   *out_x = I->src[0];
++   return true;
++}
++
++/* Match (x << sh) & mask with constant mask and constant shift < 32. */
++static bool
++va_match_lshift_and_const(const bi_instr *I, bi_index *out_x, uint32_t *out_mask,
++                          uint32_t *out_sh)
++{
++   if (!I || I->op != BI_OPCODE_LSHIFT_AND_I32 || I->not_result)
++      return false;
++   if (!va_src_clean_i32(I->src[0]))
++      return false;
++   if (!va_src_is_const_u32(I->src[1], out_mask))
++      return false;
++   if (!va_src_is_shift_u32(I->src[2], out_sh))
++      return false;
++   *out_x = I->src[0];
++   return true;
++}
++
++/* Match x + const (non-saturating, non-rounding). */
++static bool
++va_match_add_const(const bi_instr *I, bi_index *out_x, uint32_t *out_c)
++{
++   if (!I || I->dest_mod || I->round)
++      return false;
++   if (I->op == BI_OPCODE_IADD_IMM_I32 && va_src_clean_i32(I->src[0]) &&
++       !bi_is_zero(I->src[0])) {
++      *out_x = I->src[0];
++      *out_c = I->index;
++      return true;
++   }
++   if (I->op == BI_OPCODE_IADD_S32 || I->op == BI_OPCODE_IADD_U32) {
++      if (va_src_clean_i32(I->src[0]) && va_src_is_const_u32(I->src[1], out_c)) {
++         *out_x = I->src[0];
++         return true;
++      }
++      if (va_src_clean_i32(I->src[1]) && va_src_is_const_u32(I->src[0], out_c)) {
++         *out_x = I->src[1];
++         return true;
++      }
++   }
++   return false;
++}
++
++/* Match high part of bitfield split-and-shift: ((x >> k) << (k + j)) or
++ * equivalent ((x << j) & (~0u << (k + j))). */
++static bool
++va_match_high_part(bi_instr *const *lut, unsigned lut_cap, bi_index s,
++                   bi_index *out_x, uint32_t *out_k, uint32_t *out_j)
++{
++   if (!va_src_clean_i32(s))
++      return false;
++   bi_instr *ins = va_lut_get(lut, lut_cap, s);
++   if (!ins)
++      return false;
++
++   bi_index t, x;
++   uint32_t sh1, sh2, mask;
++
++   /* Form 1: (x >> k) << (k + j) */
++   if (va_match_lshift_i32(ins, &t, &sh2) &&
++       va_match_rshift_u32(va_lut_get(lut, lut_cap, t), &x, &sh1) &&
++       sh1 >= 1 && sh2 >= sh1 && sh2 < 32) {
++      *out_x = x;
++      *out_k = sh1;
++      *out_j = sh2 - sh1;
++      return true;
++   }
++
++   /* Form 2: (x << j) & (~0u << (k + j)) */
++   if (va_match_lshift_and_const(ins, &x, &mask, &sh2) && sh2 < 31) {
++      uint32_t inv = ~mask;
++      if (inv != 0 && (inv & (inv + 1u)) == 0 && inv != UINT32_MAX) {
++         uint32_t total = util_last_bit(inv);
++         if (total > sh2 && total < 32) {
++            *out_x = x;
++            *out_k = total - sh2;
++            *out_j = sh2;
++            return true;
++         }
++      }
++   }
++
++   return false;
++}
++
++/* Match low part matching (x, k, j): ((x & ((1<<k)-1)) << j) or
++ * ((x << j) & (((1<<k)-1) << j)). */
++static bool
++va_match_low_part(bi_instr *const *lut, unsigned lut_cap, bi_index s,
++                  bi_index x, uint32_t k, uint32_t j)
++{
++   if (!va_src_clean_i32(s) || k == 0 || k + j >= 32)
++      return false;
++   bi_instr *ins = va_lut_get(lut, lut_cap, s);
++   if (!ins)
++      return false;
++
++   uint32_t low_mask = (1u << k) - 1u;
++   bi_index t, y;
++   uint32_t m, sh;
++
++   /* Form 1: (x & low_mask) << j */
++   if (va_match_lshift_i32(ins, &t, &sh) && sh == j &&
++       va_match_lshift_and_const(va_lut_get(lut, lut_cap, t), &y, &m, &sh) &&
++       sh == 0 && m == low_mask && bi_is_equiv(x, y))
++      return true;
++
++   /* Form 2: (x << j) & (low_mask << j) */
++   if (va_match_lshift_and_const(ins, &y, &m, &sh) &&
++       sh == j && m == (low_mask << j) && bi_is_equiv(x, y))
++      return true;
++
++   /* Form 3: when j == 0, x & low_mask directly */
++   if (j == 0 && va_match_lshift_and_const(ins, &y, &m, &sh) &&
++       sh == 0 && m == low_mask && bi_is_equiv(x, y))
++      return true;
++
++   return false;
++}
++
++static bool
++va_replace_with_instr(bi_instr **lut, unsigned lut_cap, bi_instr *old_I,
++                      bi_instr *new_I)
++{
++   va_lut_set(lut, lut_cap, new_I->dest[0], new_I);
++   bi_remove_instruction(old_I);
++   return true;
++}
++
++static bool
++va_v12_opt_bitwise(bi_context *ctx, bi_instr **lut, unsigned lut_cap, bi_instr *I)
++{
++   if (I->nr_dests != 1 || I->dest[0].type != BI_INDEX_NORMAL ||
++       I->dest[0].swizzle != BI_SWIZZLE_H01)
++      return false;
++
++   bi_builder b = bi_init_builder(ctx, bi_before_instr(I));
++   bi_index x, y;
++   uint32_t k, k1, k2, j, m, c1, c2;
++
++   /* 1a. Double-NOT: ~(~x) -> x */
++   if (va_match_not_i32(I, &x) &&
++       va_match_not_i32(va_lut_get(lut, lut_cap, x), &y)) {
++      bi_instr *n = bi_mov_i32_to(&b, I->dest[0], y);
++      return va_replace_with_instr(lut, lut_cap, I, n);
++   }
++
++   /* 1b. Fold ~x into B operand of shift-logic ops (uses hardware .not free). */
++   if ((I->op == BI_OPCODE_LSHIFT_OR_I32 || I->op == BI_OPCODE_LSHIFT_AND_I32 ||
++        I->op == BI_OPCODE_LSHIFT_XOR_I32 || I->op == BI_OPCODE_RSHIFT_OR_I32 ||
++        I->op == BI_OPCODE_RSHIFT_AND_I32 || I->op == BI_OPCODE_RSHIFT_XOR_I32) &&
++       !I->src[1].abs && I->src[1].swizzle == BI_SWIZZLE_H01 &&
++       va_match_not_i32(va_lut_get(lut, lut_cap, I->src[1]), &y)) {
++      if (y.type == BI_INDEX_CONSTANT) {
++         uint32_t val = I->src[1].neg ? y.value : ~y.value;
++         I->src[1] = bi_imm_u32(val);
++      } else {
++         y.neg = !I->src[1].neg;
++         I->src[1] = y;
++      }
++      return true;
++   }
++
++   /* 2. Split-and-shift recombine:
++    *    ((x >> k) << (k + j)) +/|/^ ((x & ((1<<k)-1)) << j) -> (x << j)
++    */
++   if ((I->op == BI_OPCODE_IADD_S32 || I->op == BI_OPCODE_IADD_U32 ||
++        I->op == BI_OPCODE_LSHIFT_OR_I32 || I->op == BI_OPCODE_LSHIFT_XOR_I32) &&
++       !I->dest_mod && !I->round) {
++      bool is_add = (I->op == BI_OPCODE_IADD_S32 || I->op == BI_OPCODE_IADD_U32);
++      bool ok_ops = is_add ||
++                    (!I->src[1].neg && !I->src[1].abs &&
++                     va_src_is_shift_u32(I->src[2], &k) && k == 0);
++      if (ok_ops) {
++         if (va_match_high_part(lut, lut_cap, I->src[0], &x, &k, &j) &&
++             va_match_low_part(lut, lut_cap, I->src[1], x, k, j)) {
++            bi_instr *n = (j == 0)
++               ? bi_mov_i32_to(&b, I->dest[0], x)
++               : bi_lshift_or_i32_to(&b, I->dest[0], x, bi_zero(), va_shift_imm(j));
++            return va_replace_with_instr(lut, lut_cap, I, n);
++         }
++         if (va_match_high_part(lut, lut_cap, I->src[1], &x, &k, &j) &&
++             va_match_low_part(lut, lut_cap, I->src[0], x, k, j)) {
++            bi_instr *n = (j == 0)
++               ? bi_mov_i32_to(&b, I->dest[0], x)
++               : bi_lshift_or_i32_to(&b, I->dest[0], x, bi_zero(), va_shift_imm(j));
++            return va_replace_with_instr(lut, lut_cap, I, n);
++         }
++      }
++   }
++
++   /* Left-shift chains on x << k2 */
++   if (va_match_lshift_i32(I, &x, &k2) && k2 > 0) {
++      bi_instr *x_ins = va_lut_get(lut, lut_cap, x);
++      uint32_t sh_mid, c;
++
++      /* 3. ((x >> k) & m) << k -> x & (m << k)  (3 -> 1) */
++      if (va_match_lshift_and_const(x_ins, &y, &m, &sh_mid) && sh_mid == 0 &&
++          va_match_rshift_u32(va_lut_get(lut, lut_cap, y), &x, &k1) &&
++          k1 == k2) {
++         bi_instr *n = bi_lshift_and_i32_to(&b, I->dest[0], x,
++                                            bi_imm_u32(m << k1), va_shift_imm(0));
++         return va_replace_with_instr(lut, lut_cap, I, n);
++      }
++
++      /* 4. (x >> k) << k -> x & (~0u << k)  (2 -> 1) */
++      if (va_match_rshift_u32(x_ins, &y, &k1) && k1 == k2) {
++         bi_instr *n = bi_lshift_and_i32_to(&b, I->dest[0], y,
++                                            bi_imm_u32(~0u << k1), va_shift_imm(0));
++         return va_replace_with_instr(lut, lut_cap, I, n);
++      }
++
++      /* 5. (x & m) << k -> (x << k) & (m << k)  (2 -> 1) */
++      if (va_match_lshift_and_const(x_ins, &y, &m, &sh_mid) && sh_mid == 0) {
++         bi_instr *n = bi_lshift_and_i32_to(&b, I->dest[0], y,
++                                            bi_imm_u32(m << k2), va_shift_imm(k2));
++         return va_replace_with_instr(lut, lut_cap, I, n);
++      }
++
++      /* 6. (x << k1) << k2 -> x << (k1 + k2) (or 0 if >= 32) */
++      if (va_match_lshift_i32(x_ins, &y, &k1)) {
++         unsigned total = k1 + k2;
++         bi_instr *n = (total >= 32)
++            ? bi_mov_i32_to(&b, I->dest[0], bi_zero())
++            : bi_lshift_or_i32_to(&b, I->dest[0], y, bi_zero(), va_shift_imm(total));
++         return va_replace_with_instr(lut, lut_cap, I, n);
++      }
++
++      /* 7. ((x >> k) + c) << k -> (x & (~0u << k)) + (c << k)  (3 -> 2) */
++      if (va_match_add_const(x_ins, &y, &c) &&
++          va_match_rshift_u32(va_lut_get(lut, lut_cap, y), &x, &k1) &&
++          k1 == k2) {
++         bi_index aligned = bi_lshift_and_i32(&b, x, bi_imm_u32(~0u << k1), va_shift_imm(0));
++         va_lut_set(lut, lut_cap, aligned, bi_prev_op(I));
++         bi_instr *n = bi_iadd_imm_i32_to(&b, I->dest[0], aligned, c << k1);
++         return va_replace_with_instr(lut, lut_cap, I, n);
++      }
++   }
++
++   /* 8. Fuse shift into LSHIFT_OR/AND/XOR(t, y, 0) where t = (x << k) */
++   if ((I->op == BI_OPCODE_LSHIFT_OR_I32 || I->op == BI_OPCODE_LSHIFT_AND_I32 ||
++        I->op == BI_OPCODE_LSHIFT_XOR_I32) &&
++       !I->not_result && va_src_clean_i32(I->src[0]) &&
++       va_src_is_shift_u32(I->src[2], &k2) && k2 == 0) {
++      if (va_match_lshift_i32(va_lut_get(lut, lut_cap, I->src[0]), &x, &k1) && k1 > 0) {
++         I->src[0] = x;
++         I->src[2] = va_shift_imm(k1);
++         return true;
++      }
++      if ((I->op == BI_OPCODE_LSHIFT_OR_I32 || I->op == BI_OPCODE_LSHIFT_XOR_I32) &&
++          !I->src[1].neg && !I->src[1].abs && I->src[1].swizzle == BI_SWIZZLE_H01 &&
++          va_match_lshift_i32(va_lut_get(lut, lut_cap, I->src[1]), &x, &k1) && k1 > 0) {
++         bi_index other = I->src[0];
++         I->src[0] = x;
++         I->src[1] = other;
++         I->src[2] = va_shift_imm(k1);
++         return true;
++      }
++   }
++
++   /* 9. Fold (x + c1) + c2 -> x + (c1 + c2) */
++   if (va_match_add_const(I, &x, &c2) &&
++       va_match_add_const(va_lut_get(lut, lut_cap, x), &y, &c1)) {
++      bi_instr *n = (y.type == BI_INDEX_CONSTANT)
++         ? bi_mov_i32_to(&b, I->dest[0], bi_imm_u32(y.value + c1 + c2))
++         : bi_iadd_imm_i32_to(&b, I->dest[0], y, c1 + c2);
++      return va_replace_with_instr(lut, lut_cap, I, n);
++   }
++
++   /* 10. (x + c1) & mask simplifications (exact mod 2^32). */
++   if (va_match_lshift_and_const(I, &x, &m, &k) && k == 0 && m != 0 &&
++       va_match_add_const(va_lut_get(lut, lut_cap, x), &y, &c1)) {
++      unsigned top = util_last_bit(m);
++      /* 10a. Low mask unaffected by aligned add: (x + 0xF0) & 0xC -> x & 0xC */
++      if (top < 32 && (c1 & ((1u << top) - 1u)) == 0) {
++         bi_instr *n = bi_lshift_and_i32_to(&b, I->dest[0], y, bi_imm_u32(m), va_shift_imm(0));
++         return va_replace_with_instr(lut, lut_cap, I, n);
++      }
++      /* 10b. High-mask aligned add: (x + 0xF0) & ~3 -> (x & ~3) + 0xF0 */
++      uint32_t inv = ~m;
++      if (inv != 0 && (inv & (inv + 1u)) == 0 && inv != UINT32_MAX &&
++          (c1 & inv) == 0) {
++         bi_index aligned = bi_lshift_and_i32(&b, y, bi_imm_u32(m), va_shift_imm(0));
++         va_lut_set(lut, lut_cap, aligned, bi_prev_op(I));
++         bi_instr *n = bi_iadd_imm_i32_to(&b, I->dest[0], aligned, c1);
++         return va_replace_with_instr(lut, lut_cap, I, n);
++      }
++   }
++
++   /* 11. Reassociate (x + c1) + (x & mask) -> (x + (x & mask)) + c1
++    *     so CSE shares (x + (x & mask)) across multiple offsets of x. */
++   if ((I->op == BI_OPCODE_IADD_S32 || I->op == BI_OPCODE_IADD_U32) &&
++       !I->dest_mod && !I->round &&
++       va_src_clean_i32(I->src[0]) && va_src_clean_i32(I->src[1])) {
++      for (int side = 0; side < 2; ++side) {
++         bi_instr *add_ins = va_lut_get(lut, lut_cap, I->src[side]);
++         bi_instr *and_ins = va_lut_get(lut, lut_cap, I->src[1 - side]);
++         uint32_t sh;
++         bi_index a_x;
++         if (va_match_add_const(add_ins, &x, &c1) &&
++             va_match_lshift_and_const(and_ins, &a_x, &m, &sh) &&
++             sh == 0 && bi_is_equiv(x, a_x)) {
++            bi_index sum = bi_iadd_s32(&b, x, I->src[1 - side], false);
++            va_lut_set(lut, lut_cap, sum, bi_prev_op(I));
++            bi_instr *n = bi_iadd_imm_i32_to(&b, I->dest[0], sum, c1);
++            return va_replace_with_instr(lut, lut_cap, I, n);
++         }
++      }
++   }
++
++   /* 12. x - (x & m) -> x & ~m  and  (a + b) - (b & m) -> a + (b & ~m) */
++   if ((I->op == BI_OPCODE_ISUB_S32 || I->op == BI_OPCODE_ISUB_U32) &&
++       !I->dest_mod && !I->round &&
++       va_src_clean_i32(I->src[0]) && va_src_clean_i32(I->src[1])) {
++      bi_instr *and_ins = va_lut_get(lut, lut_cap, I->src[1]);
++      if (and_ins && and_ins->op == BI_OPCODE_LSHIFT_AND_I32 && !and_ins->not_result &&
++          va_src_clean_i32(and_ins->src[0]) && !and_ins->src[1].abs &&
++          and_ins->src[1].swizzle == BI_SWIZZLE_H01 &&
++          va_src_is_shift_u32(and_ins->src[2], &k) && k == 0 &&
++          (and_ins->src[1].type == BI_INDEX_NORMAL ||
++           and_ins->src[1].type == BI_INDEX_CONSTANT)) {
++         bi_index mask = and_ins->src[1];
++         if (mask.type == BI_INDEX_CONSTANT)
++            mask = bi_imm_u32(mask.neg ? mask.value : ~mask.value);
++         else
++            mask.neg = !mask.neg;
++
++         if (bi_is_equiv(I->src[0], and_ins->src[0])) {
++            bi_instr *n = bi_lshift_and_i32_to(&b, I->dest[0], I->src[0], mask, va_shift_imm(0));
++            return va_replace_with_instr(lut, lut_cap, I, n);
++         }
++         bi_instr *add_ins = va_lut_get(lut, lut_cap, I->src[0]);
++         if (add_ins && (add_ins->op == BI_OPCODE_IADD_S32 || add_ins->op == BI_OPCODE_IADD_U32) &&
++             !add_ins->dest_mod && !add_ins->round &&
++             va_src_clean_i32(add_ins->src[0]) && va_src_clean_i32(add_ins->src[1])) {
++            bi_index other = bi_null();
++            if (bi_is_equiv(add_ins->src[1], and_ins->src[0]))
++               other = add_ins->src[0];
++            else if (bi_is_equiv(add_ins->src[0], and_ins->src[0]))
++               other = add_ins->src[1];
++            if (!bi_is_null(other)) {
++               bi_index masked = bi_lshift_and_i32(&b, and_ins->src[0], mask, va_shift_imm(0));
++               va_lut_set(lut, lut_cap, masked, bi_prev_op(I));
++               bi_instr *n = bi_iadd_s32_to(&b, I->dest[0], other, masked, false);
++               return va_replace_with_instr(lut, lut_cap, I, n);
++            }
++         }
++      }
++   }
++
++   return false;
++}
++
++static void
++va_v12_optimize_bitwise(bi_context *ctx)
++{
++   unsigned cap = ctx->ssa_alloc + 256;
++   bi_instr **lut = rzalloc_array(ctx, bi_instr *, cap);
++   if (!lut)
++      return;
++
++   bi_foreach_instr_global(ctx, I) {
++      bi_foreach_dest(I, d) {
++         va_lut_set(lut, cap, I->dest[d], I);
++      }
++   }
++
++   bool any_change = false;
++   for (unsigned iter = 0; iter < 4; ++iter) {
++      bool changed = false;
++      bi_foreach_instr_global_safe(ctx, I) {
++         if (va_v12_opt_bitwise(ctx, lut, cap, I)) {
++            changed = true;
++            any_change = true;
++         }
++      }
++      if (!changed)
++         break;
++      if (ctx->ssa_alloc >= cap) {
++         unsigned new_cap = ctx->ssa_alloc + 256;
++         bi_instr **nlut = rzalloc_array(ctx, bi_instr *, new_cap);
++         if (!nlut)
++            break;
++         memcpy(nlut, lut, cap * sizeof(*lut));
++         ralloc_free(lut);
++         lut = nlut;
++         cap = new_cap;
++      }
++   }
++
++   if (any_change) {
++      /* Propagate only clean SSA-to-SSA MOV_I32 without running
++       * bi_opt_copy_prop (whose bi_opt_byte_prop can re-synthesize
++       * MKVEC.v4i8 after bi_lower_mkvec_swz has already run).
++       */
++      unsigned nssa = ctx->ssa_alloc;
++      bi_index *repl = rzalloc_array(ctx, bi_index, nssa);
++      if (repl) {
++         bool any_mov = false;
++         bi_foreach_instr_global(ctx, I) {
++            if (I->op == BI_OPCODE_MOV_I32 && I->nr_srcs == 1 &&
++                bi_is_ssa(I->dest[0]) && I->dest[0].value < nssa &&
++                bi_is_ssa(I->src[0]) && I->src[0].value < nssa &&
++                I->src[0].offset == 0 && va_src_clean_i32(I->src[0])) {
++               repl[I->dest[0].value] = I->src[0];
++               any_mov = true;
++            }
++         }
++         if (any_mov) {
++            bi_foreach_instr_global(ctx, I) {
++               bi_foreach_src(I, s) {
++                  bi_index orig = I->src[s];
++                  if (!bi_is_ssa(orig) || orig.offset != 0 ||
++                      orig.value >= nssa || bi_is_null(repl[orig.value]))
++                     continue;
++                  bi_index cur = orig;
++                  for (unsigned hop = 0; hop < 16; ++hop) {
++                     if (!bi_is_ssa(cur) || cur.value >= nssa ||
++                         bi_is_null(repl[cur.value]))
++                        break;
++                     cur = repl[cur.value];
++                  }
++                  I->src[s].value = cur.value;
++               }
++            }
++         }
++         ralloc_free(repl);
++      }
++      bi_opt_dce(ctx, false);
++   }
++
++   ralloc_free(lut);
++}
++
+ static void
+ va_optimize_forward(bi_context *ctx)
+ {
+@@ -395,4 +940,6 @@ va_optimize(bi_context *ctx)
+    }
+ 
+    va_optimize_forward(ctx);
++   if (ctx->arch >= 10)
++      va_v12_optimize_bitwise(ctx);
+ }
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index 5230169..0d02bcc 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -12,6 +12,10 @@
+  */
+ 
+ #include <stdint.h>
++#include "util/u_debug.h"
++#if DETECT_OS_ANDROID && PAN_ARCH >= 10
++#include <android/log.h>
++#endif
+ #include "genxml/gen_macros.h"
+ 
+ #include "drm-uapi/panthor_drm.h"
+@@ -1843,17 +1847,143 @@ vega_rt_eligible(const struct panvk_rendering_state *r, unsigned i)
+            a->iview->format == PIPE_FORMAT_R8G8B8A8_UNORM);
+ }
+ 
++/* A LOAD followed by STORE to the same image needs no writeback when
++ * no draw touched the target. Keep tile offsets, preload, CRC policy and
++ * incremental-render descriptors unchanged. Limit to ordinary v12 MRT passes
++ * and never disable the single hardware CRC-selected RT.
++ */
++static uint8_t
++vega_unchanged_rts(struct panvk_cmd_buffer *cmdbuf, int *out_crc_rt)
++{
++   const struct panvk_rendering_state *r = &cmdbuf->state.gfx.render;
++   struct pan_fb_crc_rt_info crc_info = { .rt = -1 };
++   const bool has_crc = render_get_crc_info(cmdbuf, &crc_info);
++   if (out_crc_rt)
++      *out_crc_rt = has_crc ? crc_info.rt : -1;
++
++   if (PAN_ARCH < 10 || r->fb.layout.rt_count < 2 ||
++       r->fb.layout.rt_count > PAN_MAX_RTS ||
++       r->fb.layout.sample_count != 1 || r->layer_count != 1 ||
++       r->view_mask ||
++       (r->flags & (VK_RENDERING_SUSPENDING_BIT |
++                    VK_RENDERING_RESUMING_BIT |
++                    VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT)) ||
++       r->rt_alias_mask ||
++       cmdbuf->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
++       !to_panvk_physical_device(cmdbuf->vk.base.device->physical)->vega_rt_fix)
++      return 0;
++
++   uint8_t skip = 0;
++   const uint8_t candidates =
++      BITFIELD_MASK(r->fb.layout.rt_count) &
++      ~(r->rt_written_mask | r->rt_unsafe_mask);
++   u_foreach_bit(i, candidates) {
++      if (has_crc && (int)i == crc_info.rt)
++         continue;
++      const struct pan_fb_store_target *st = &r->fb.store.rts[i];
++      const struct pan_fb_load_target *ld = &r->fb.load.rts[i];
++      if (st->store && st->iview && st->iview == ld->iview &&
++          !st->always && !ld->always &&
++          st->msaa == PAN_FB_MSAA_COPY_ALL && ld->msaa == PAN_FB_MSAA_COPY_ALL &&
++          ld->in_bounds_load == PAN_FB_LOAD_IMAGE &&
++          ld->border_load == PAN_FB_LOAD_IMAGE &&
++          !r->fb.resolve.rts[i].iview &&
++          !r->color_attachments.resolve[i].dst_iview &&
++          r->fb.layout.rt_formats[i] != PIPE_FORMAT_NONE &&
++          !pan_format_is_yuv(r->fb.layout.rt_formats[i]))
++         skip |= BITFIELD_BIT(i);
++   }
++   return skip;
++}
++
++#if PAN_ARCH >= 10
++/* Recording-time counters, per thread. A reused command buffer is counted
++ * once, not once per submit. These are not physical memory transactions.
++ */
++DEBUG_GET_ONCE_BOOL_OPTION(vega_mrt_stats, "VEGAVK_MRT_STATS", false)
++DEBUG_GET_ONCE_BOOL_OPTION(vega_mrt_fpk, "PANVK_MRT_FPK", true)
++
++struct vega_mrt_stats {
++   unsigned passes, loads, stores, untouched, skipped, affected, alias, unsafe;
++   unsigned draws, partial, oq, discard, app_discard, inj_discard, sidefx, depth_export, dest_read;
++   unsigned dcd, kill[4], update_late, fpk, fpk_gained, killable;
++   unsigned fpk_fail[7], no_can_fpk[4];
++   unsigned written[8], saved[8];
++};
++
++static _Thread_local struct vega_mrt_stats mrt_stats;
++
+ static void
+-patch_aliased_rt_stores(struct panvk_cmd_buffer *cmdbuf)
++vega_record_mrt(const struct panvk_rendering_state *r, unsigned skip, int crc_rt)
++{
++   struct vega_mrt_stats *s = &mrt_stats;
++   const struct pan_fb_layout *fb = &r->fb.layout;
++   const unsigned n = MIN2(fb->rt_count, 8u);
++   s->passes++;
++   s->alias += !!r->rt_alias_mask;
++   s->unsafe += r->rt_unsafe_mask == UINT8_MAX;
++   s->affected += !!skip;
++   s->skipped += util_bitcount(skip);
++   for (unsigned i = 0; i < n; i++) {
++      bool written = r->rt_written_mask & BITFIELD_BIT(i);
++      bool store = r->fb.store.rts[i].store;
++      s->loads += r->fb.load.rts[i].in_bounds_load == PAN_FB_LOAD_IMAGE;
++      s->stores += store;
++      s->untouched += store && !written;
++      s->written[i] += written;
++      s->saved[i] += !!(skip & BITFIELD_BIT(i));
++   }
++
++   /* Cumulative totals. Dimensions and masks describe the last pass. */
++   if (s->passes != 1 && (s->passes & 31))
++      return;
++
++   const struct pan_fb_bbox a = fb->render_area_px;
++   const struct pan_fb_bbox t = fb->tiling_area_px;
++   mesa_logi("VegaMRT v145 passes=%u rtCnt=%u crcRT=%d flags=%x load=%u store=%u "
++             "untouched=%u skip=%u affected=%u alias=%u unsafe=%u "
++             "writtenRT=%u,%u,%u,%u,%u,%u,%u,%u skipRT=%u,%u,%u,%u,%u,%u,%u,%u "
++             "draw=%u partial=%u oq=%u discard=%u appDisc=%u injDisc=%u global=%u zsExport=%u dstRead=%u "
++             "dcd=%u killFSWL=%u,%u,%u,%u updateLate=%u fpk=%u fpkGained=%u killable=%u "
++             "fpkFail=%u,%u,%u,%u,%u,%u,%u noCanFpk=%u,%u,%u,%u "
++             "last fb=%ux%u render=%dx%d tiling=%dx%d tilePx=%u mask=%02x unsafe=%02x skipMask=%02x",
++             s->passes, fb->rt_count, crc_rt, r->flags, s->loads, s->stores,
++             s->untouched, s->skipped, s->affected, s->alias, s->unsafe,
++             s->written[0], s->written[1], s->written[2], s->written[3],
++             s->written[4], s->written[5], s->written[6], s->written[7],
++             s->saved[0], s->saved[1], s->saved[2], s->saved[3],
++             s->saved[4], s->saved[5], s->saved[6], s->saved[7],
++             s->draws, s->partial, s->oq, s->discard, s->app_discard, s->inj_discard, s->sidefx, s->depth_export,
++             s->dest_read, s->dcd, s->kill[0], s->kill[1], s->kill[2], s->kill[3], s->update_late, s->fpk,
++             s->fpk_gained, s->killable,
++             s->fpk_fail[0], s->fpk_fail[1], s->fpk_fail[2], s->fpk_fail[3],
++             s->fpk_fail[4], s->fpk_fail[5], s->fpk_fail[6],
++             s->no_can_fpk[0], s->no_can_fpk[1], s->no_can_fpk[2], s->no_can_fpk[3],
++             fb->width_px, fb->height_px, a.max_x - a.min_x + 1, a.max_y - a.min_y + 1,
++             t.max_x - t.min_x + 1, t.max_y - t.min_y + 1, fb->tile_size_px,
++             r->rt_written_mask, r->rt_unsafe_mask, skip);
++}
++#endif
++
++static void
++patch_rt_stores(struct panvk_cmd_buffer *cmdbuf)
+ {
+    struct panvk_rendering_state *render = &cmdbuf->state.gfx.render;
+-   if (!render->rt_alias_mask || !render->fbds.cpu)
++   if (!render->fbds.cpu)
+       return;
+ 
+    const struct pan_fb_layout *fb = &render->fb.layout;
+    const struct pan_fb_store *store = &render->fb.store;
+    const uint8_t written = render->rt_written_mask;
+-   uint8_t disable_mask = 0;
++   int crc_rt = -1;
++   uint8_t disable_mask = vega_unchanged_rts(cmdbuf, &crc_rt);
++#if PAN_ARCH >= 10
++   if (fb->rt_count >= 2 && debug_get_option_vega_mrt_stats())
++      vega_record_mrt(render, disable_mask, crc_rt);
++#endif
++   if (!render->rt_alias_mask && !disable_mask)
++      return;
++
+    uint8_t visited = 0;
+    for (unsigned i = 0; i < fb->rt_count; i++) {
+       if (!(render->rt_alias_mask & BITFIELD_BIT(i)) ||
+@@ -1909,7 +2039,9 @@ patch_aliased_rt_stores(struct panvk_cmd_buffer *cmdbuf)
+    const uint32_t fbds_stride =
+       ALIGN_POT(enabled_layer_count * fbd_sz, fbds_alignment);
+ 
+-   for (unsigned b_idx = 0; b_idx < 1 + PANVK_IR_PASS_COUNT; b_idx++) {
++   /* Only aliased stores have contiguous incremental descriptors. */
++   const unsigned count = render->rt_alias_mask ? 1 + PANVK_IR_PASS_COUNT : 1;
++   for (unsigned b_idx = 0; b_idx < count; b_idx++) {
+       uint8_t *base = (uint8_t *)render->fbds.cpu + fbds_stride * b_idx;
+ 
+       for (uint32_t layer = 0; layer < enabled_layer_count; layer++) {
+@@ -2916,11 +3048,16 @@ struct panvk_dcd_flags {
+    struct pan_earlyzs_state earlyzs;
+    uint8_t rt_written;
+    uint8_t rt_read;
++#if PAN_ARCH >= 10
++   bool fpk, fpk_gained, killable;
++   uint8_t fpk_fail_mask, no_can_fpk_mask;
++#endif
+ };
+ 
+ static void
+ build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
+                 const struct panvk_shader_variant *fs,
++                uint8_t fpk_needed_rts,
+                 struct panvk_dcd_flags *out)
+ {
+    memset(out, 0, sizeof(*out));
+@@ -2939,12 +3076,26 @@ build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
+    uint8_t rt_mask = cmdbuf->state.gfx.render.bound_attachments &
+                      MESA_VK_RP_ATTACHMENT_ANY_COLOR_BITS;
+ 
++   bool effective_discard = fs ? fs->info.fs.can_discard : false;
++#if PAN_ARCH >= 10
++   if (fs) {
++      const struct panvk_shader_variant *vs = get_vs(cmdbuf);
++      const bool injected_active =
++         (fs->fs.lowered_clip_cull &&
++          (cmdbuf->state.gfx.gs.rast || !vs ||
++           vs->gs.vs_clip_count || vs->gs.vs_cull_count)) ||
++         (fs->fs.lowered_vp_scissor &&
++          ((vs && vs->gs.writes_viewport) || dyns->vp.viewport_count > 1)) ||
++         (fs->fs.lowered_depth_bounds && depth_bounds);
++      effective_discard = fs->fs.app_can_discard || injected_active;
++   }
++#endif
+    if (fs) {
+       out->rt_written =
+          color_attachment_written_mask(fs, &dyns->cal, &dyns->cb);
+       out->rt_read = color_attachment_read_mask(fs, &dyns->ial, rt_mask);
+       shader_modifies_coverage = fs->info.fs.writes_coverage ||
+-                                 fs->info.fs.can_discard || alpha_to_coverage ||
++                                 effective_discard || alpha_to_coverage ||
+                                  depth_bounds;
+    }
+ 
+@@ -2983,13 +3134,50 @@ build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
+             cmdbuf->vk.dynamic_graphics_state.rasterization_order_access &
+             VK_IMAGE_ASPECT_COLOR_BIT;
+ 
++         const uint8_t fpk_mask =
++            PAN_ARCH >= 10 ? fpk_needed_rts : rt_mask;
++         bool can_fpk = fs->info.fs.can_fpk;
++#if PAN_ARCH >= 10
++         uint32_t effective_outputs_read = fs->info.fs.outputs_read;
++         if (fs->fs.lowered_depth_bounds && !depth_bounds &&
++             !z_attachment_read(fs, &dyns->ial) && !fs->fs.tile_image_z_read)
++            effective_outputs_read &= ~BITFIELD_BIT(FRAG_RESULT_DEPTH);
++         can_fpk |= !effective_discard && !fs->info.fs.writes_depth &&
++                    !fs->info.fs.writes_stencil &&
++                    !fs->info.fs.writes_coverage && !effective_outputs_read;
++#endif
+          cfg.allow_forward_pixel_to_kill =
+-            fs->info.fs.can_fpk && !(rt_mask & ~out->rt_written) &&
++            can_fpk && !(fpk_mask & ~out->rt_written) &&
+             !(out->rt_read & out->rt_written) && !alpha_to_coverage &&
+             !cmdbuf->state.gfx.cb.info.any_dest_read && !roa_color &&
+             !depth_bounds;
+ 
+          cfg.allow_forward_pixel_to_be_killed = !fs->info.writes_global;
++#if PAN_ARCH >= 10
++         out->fpk = cfg.allow_forward_pixel_to_kill;
++         out->fpk_gained = cfg.allow_forward_pixel_to_kill &&
++                           !!(rt_mask & ~out->rt_written);
++         out->killable = cfg.allow_forward_pixel_to_be_killed;
++         if (!cfg.allow_forward_pixel_to_kill) {
++            uint8_t ff = 0;
++            if (!can_fpk) ff |= BITFIELD_BIT(0);
++            if (fpk_mask & ~out->rt_written) ff |= BITFIELD_BIT(1);
++            if (out->rt_read & out->rt_written) ff |= BITFIELD_BIT(2);
++            if (alpha_to_coverage) ff |= BITFIELD_BIT(3);
++            if (cmdbuf->state.gfx.cb.info.any_dest_read) ff |= BITFIELD_BIT(4);
++            if (roa_color) ff |= BITFIELD_BIT(5);
++            if (depth_bounds) ff |= BITFIELD_BIT(6);
++            out->fpk_fail_mask = ff;
++            if (!can_fpk) {
++               uint8_t nf = 0;
++               if (effective_discard) nf |= BITFIELD_BIT(0);
++               if (fs->info.fs.writes_depth || fs->info.fs.writes_stencil) nf |= BITFIELD_BIT(1);
++               if (fs->info.fs.writes_coverage) nf |= BITFIELD_BIT(2);
++               if (effective_outputs_read) nf |= BITFIELD_BIT(3);
++               out->no_can_fpk_mask = nf;
++            }
++         }
++#endif
+ 
+          bool writes_zs = writes_z || writes_s;
+          bool zs_always_passes = ds_test_always_passes(cmdbuf);
+@@ -3003,8 +3191,15 @@ build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
+          if (roa_zs)
+             zs_read = PAN_EARLYZS_ZS_TILEBUF_READ_NO_OPT;
+ 
++         const struct pan_earlyzs_lut ez_lut =
++#if PAN_ARCH >= 10
++            effective_discard ? fs->fs.earlyzs_lut
++                              : fs->fs.earlyzs_no_discard_lut;
++#else
++            fs->fs.earlyzs_lut;
++#endif
+          out->earlyzs =
+-            pan_earlyzs_get(fs->fs.earlyzs_lut, writes_zs || oq,
++            pan_earlyzs_get(ez_lut, writes_zs || oq,
+                             alpha_to_coverage, zs_always_passes, zs_read);
+          if (depth_bounds) {
+             out->earlyzs.kill = MALI_PIXEL_KILL_FORCE_LATE;
+@@ -3151,10 +3346,49 @@ prepare_dcd(struct panvk_cmd_buffer *cmdbuf,
+       panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_VERTEX_TILER);
+    /* Track on every draw, even when all DCD words are cached. */
+    struct panvk_rendering_state *r = &cmdbuf->state.gfx.render;
+-   if (PAN_ARCH == 12 && fs && r->fb.layout.rt_count > 1) {
++   const uint8_t bound_rt_mask =
++      r->bound_attachments & MESA_VK_RP_ATTACHMENT_ANY_COLOR_BITS;
++   uint8_t fpk_needed_rts = bound_rt_mask;
++#if PAN_ARCH >= 10
++   if (debug_get_option_vega_mrt_fpk() &&
++       cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
++       !inherits_render_ctx(cmdbuf) &&
++       !(r->flags & (VK_RENDERING_RESUMING_BIT |
++                     VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT)) &&
++       r->rt_unsafe_mask != UINT8_MAX) {
++      /* Pre-frame preload finishes before primitive rasterization per tile.
++       * Within this render pass, an older in-flight fragment can only write
++       * RTs touched by earlier draws (r->rt_written_mask captured before
++       * this draw). Overlapping fragments inside draw #1 write identical RTs.
++       */
++      fpk_needed_rts = r->rt_written_mask & bound_rt_mask;
++   }
++#endif
++   if (PAN_ARCH >= 10 && fs && r->fb.layout.rt_count > 1) {
+       const struct vk_dynamic_graphics_state *ds = &cmdbuf->vk.dynamic_graphics_state;
+       const uint8_t mask = color_attachment_written_mask(fs, &ds->cal, &ds->cb);
+       r->rt_written_mask |= mask;
++#if PAN_ARCH >= 10
++      if (r->fb.layout.rt_count >= 2 && debug_get_option_vega_mrt_stats()) {
++         mrt_stats.draws++;
++         mrt_stats.partial += (bound_rt_mask & ~mask) != 0;
++         mrt_stats.oq += cmdbuf->state.gfx.occlusion_query.mode != MALI_OCCLUSION_MODE_DISABLED;
++         const struct panvk_shader_variant *vs_st = get_vs(cmdbuf);
++         const bool inj_act =
++            (fs->fs.lowered_clip_cull &&
++             (cmdbuf->state.gfx.gs.rast || !vs_st ||
++              vs_st->gs.vs_clip_count || vs_st->gs.vs_cull_count)) ||
++            (fs->fs.lowered_vp_scissor &&
++             ((vs_st && vs_st->gs.writes_viewport) || ds->vp.viewport_count > 1)) ||
++            (fs->fs.lowered_depth_bounds && depth_bounds_active(cmdbuf));
++         mrt_stats.discard += fs->fs.app_can_discard || inj_act;
++         mrt_stats.app_discard += fs->fs.app_can_discard;
++         mrt_stats.inj_discard += inj_act;
++         mrt_stats.sidefx += fs->info.writes_global;
++         mrt_stats.depth_export += fs->info.fs.writes_depth || fs->info.fs.writes_stencil;
++         mrt_stats.dest_read += cmdbuf->state.gfx.cb.info.any_dest_read;
++      }
++#endif
+       r->rt_unsafe_mask |= color_attachment_read_mask(fs, &ds->ial, r->bound_attachments);
+       u_foreach_bit(i, mask) {
+          if (ds->cb.attachments[i].write_mask != 0xf || ds->cb.logic_op_enable)
+@@ -3209,6 +3443,11 @@ prepare_dcd(struct panvk_cmd_buffer *cmdbuf,
+       fs_user_dirty(cmdbuf) || gfx_state_dirty(cmdbuf, RENDER_STATE) ||
+       gfx_state_dirty(cmdbuf, IDVS) ||
+       gfx_state_dirty(cmdbuf, OQ) || dcd2_dirty;
++#if PAN_ARCH >= 10
++   dcd0_dirty |= (fpk_needed_rts != r->fpk_emitted_mask) ||
++                 gfx_state_dirty(cmdbuf, VS) ||
++                 dyn_gfx_state_dirty(cmdbuf, VP_VIEWPORT_COUNT);
++#endif
+    bool dcd1_dirty = dyn_gfx_state_dirty(cmdbuf, MS_RASTERIZATION_SAMPLES) ||
+                      dyn_gfx_state_dirty(cmdbuf, MS_SAMPLE_MASK) ||
+                      /* line mode needs primitive topology */
+@@ -3226,10 +3465,28 @@ prepare_dcd(struct panvk_cmd_buffer *cmdbuf,
+       return;
+ 
+    struct panvk_dcd_flags dcd_flags;
+-   build_dcd_flags(cmdbuf, fs, &dcd_flags);
++   build_dcd_flags(cmdbuf, fs, fpk_needed_rts, &dcd_flags);
+    *earlyzs = dcd_flags.earlyzs;
+ 
+    if (dcd0_dirty) {
++#if PAN_ARCH >= 10
++      r->fpk_emitted_mask = fpk_needed_rts;
++      /* Count emitted DCD0 state, not cached draws or actual killed pixels. */
++      if (fs && r->fb.layout.rt_count >= 2 && debug_get_option_vega_mrt_stats()) {
++         mrt_stats.dcd++;
++         mrt_stats.kill[earlyzs->kill]++;
++         mrt_stats.update_late += earlyzs->update == MALI_PIXEL_KILL_FORCE_LATE;
++         mrt_stats.fpk += dcd_flags.fpk;
++         mrt_stats.fpk_gained += dcd_flags.fpk_gained;
++         mrt_stats.killable += dcd_flags.killable;
++         if (!dcd_flags.fpk) {
++            u_foreach_bit(k, dcd_flags.fpk_fail_mask)
++               mrt_stats.fpk_fail[k]++;
++            u_foreach_bit(k, dcd_flags.no_can_fpk_mask)
++               mrt_stats.no_can_fpk[k]++;
++         }
++      }
++#endif
+       cs_update_vt_ctx(b)
+          cs_move32_to(b, cs_sr_reg32(b, IDVS, DCD0),
+                       dcd_flags.flags_0.opaque[0]);
+@@ -5231,20 +5488,24 @@ tess_draw_one(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *dra
+       emit_xfb_jobs(cmdbuf, cap_stage, gs ? gs_idx.gpu : tes_idx.gpu, gs ? 0 : tess_vpp);
+    vt_save_regs(b, saved.gpu, true);
+ 
+-   /* The rasterization pass. The tess eval shader leaves one vertex per tessellator index in
+-    * index order, and the identity index buffer it writes draws the tessellator's own
+-    * primitives; without a GS, draw indirectly using the exact tessellated index count. */
++   /* Both tess.cl paths write {count, 1, 0, 0, 0}. Its first four
++    * words are also a VkDrawIndirectCommand. TES already emits vertices
++    * in index order. Keep the index allocation for cached older shaders
++    * which still write it, and the indexed path for GS and XFB.
++    */
++   const bool linear = PAN_ARCH >= 10 && !gs && !tes->gs.xfb_dwords;
+    cmdbuf->state.gfx.sysvals.gs_io.pos = gs ? gs_pos.gpu : tes_pos.gpu;
+    cmdbuf->state.gfx.sysvals.gs_io.general = gs ? gs_gen.gpu : tes_gen.gpu;
+    const struct panvk_draw_info rast_draw = {
+-      .index.buffer_dev_addr = gs ? gs_idx.gpu : tes_idx.gpu,
+-      .index.buffer_size = n_idx * 4,
+-      .index.index_size = 4,
++      .index.buffer_dev_addr = linear ? 0 : (gs ? gs_idx.gpu : tes_idx.gpu),
++      .index.buffer_size = linear ? 0 : n_idx * 4,
++      .index.index_size = linear ? 0 : 4,
+       .vertex.count = n_idx,
+       .instance.count = 1,
+       .indirect.buffer_dev_addr = gs ? 0 : blob.gpu + draws_off,
+       .indirect.draw_count = gs ? 0 : 1,
+-      .indirect.stride = gs ? 0 : sizeof(VkDrawIndexedIndirectCommand),
++      .indirect.stride = gs ? 0 : (linear ? sizeof(VkDrawIndirectCommand)
++                                         : sizeof(VkDrawIndexedIndirectCommand)),
+       .prim = vpp == 3 ? MESA_PRIM_TRIANGLES : vpp == 2 ? MESA_PRIM_LINES : MESA_PRIM_POINTS,
+    };
+ 
+@@ -5951,6 +6212,7 @@ panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
+       state->render.rt_unsafe_mask = 0;
+       state->render.rt_written_mask = 0;
+       state->render.rt_alias_mask = 0;
++      state->render.fpk_emitted_mask = UINT8_MAX;
+    }
+ 
+    panvk_per_arch(panvk_instr_begin_work)(PANVK_SUBQUEUE_VERTEX_TILER, cmdbuf,
+@@ -6886,7 +7148,7 @@ flush_render_ctx(struct panvk_cmd_buffer *cmdbuf)
+    }
+ 
+    if (cmdbuf->state.gfx.render.fbds.gpu || inherits_render_ctx(cmdbuf)) {
+-      patch_aliased_rt_stores(cmdbuf);
++      patch_rt_stores(cmdbuf);
+       flush_tiling(cmdbuf);
+       issue_fragment_jobs(cmdbuf);
+ 
+@@ -6897,6 +7159,7 @@ flush_render_ctx(struct panvk_cmd_buffer *cmdbuf)
+           sizeof(cmdbuf->state.gfx.render.fbds));
+    cmdbuf->state.gfx.render.rt_written_mask = 0;
+    cmdbuf->state.gfx.render.rt_alias_mask = 0;
++   cmdbuf->state.gfx.render.fpk_emitted_mask = UINT8_MAX;
+    memset(&cmdbuf->state.gfx.render.oq, 0, sizeof(cmdbuf->state.gfx.render.oq));
+    cmdbuf->state.gfx.render.tiler = 0;
+ 
+@@ -6973,11 +7236,12 @@ panvk_per_arch(CmdEndRendering2KHR)(
+             return;
+       }
+ 
+-      patch_aliased_rt_stores(cmdbuf);
++      patch_rt_stores(cmdbuf);
+       memset(&cmdbuf->state.gfx.render.fbds, 0,
+              sizeof(cmdbuf->state.gfx.render.fbds));
+       cmdbuf->state.gfx.render.rt_written_mask = 0;
+       cmdbuf->state.gfx.render.rt_alias_mask = 0;
++      cmdbuf->state.gfx.render.fpk_emitted_mask = UINT8_MAX;
+       memset(&cmdbuf->state.gfx.render.oq, 0,
+              sizeof(cmdbuf->state.gfx.render.oq));
+       cmdbuf->state.gfx.render.tiler = 0;
+@@ -7098,7 +7362,14 @@ panvk_per_arch(cmd_draw_fullscreen)(struct vk_command_buffer *cmd,
+ 
+    prepare_fs(cmdbuf, fs);
+ 
+-   build_dcd_flags(cmdbuf, fs, &dcd_flags);
++   /* Meta rectangles bypass prepare_dcd(), including attachment clears. */
++   if (PAN_ARCH >= 10 && cmdbuf->state.gfx.render.fb.layout.rt_count > 1)
++      cmdbuf->state.gfx.render.rt_unsafe_mask = UINT8_MAX;
++
++   build_dcd_flags(cmdbuf, fs,
++                   cmdbuf->state.gfx.render.bound_attachments &
++                      MESA_VK_RP_ATTACHMENT_ANY_COLOR_BITS,
++                   &dcd_flags);
+ 
+    if (fixed_func_depth_write) {
+       rs.depth_clamp_enable = true;
+diff --git a/src/panfrost/vulkan/panvk_cmd_draw.h b/src/panfrost/vulkan/panvk_cmd_draw.h
+index 0e22bf9..7be18b4 100644
+--- a/src/panfrost/vulkan/panvk_cmd_draw.h
++++ b/src/panfrost/vulkan/panvk_cmd_draw.h
+@@ -123,6 +123,7 @@ struct panvk_rendering_state {
+    uint8_t rt_written_mask;
+    uint8_t rt_alias_mask;
+    uint8_t rt_unsafe_mask;
++   uint8_t fpk_emitted_mask;
+ 
+    /* Blocks that can patch to flip the provoking vertex mode if we need to
+     * emit FBDs/TDs before we know which mode the application is using */
+diff --git a/src/panfrost/vulkan/panvk_gs.h b/src/panfrost/vulkan/panvk_gs.h
+index 54a0467..12abb3d 100644
+--- a/src/panfrost/vulkan/panvk_gs.h
++++ b/src/panfrost/vulkan/panvk_gs.h
+@@ -177,6 +177,8 @@ struct panvk_gs_lower_options {
+     * the data, so the dump shows whether in_pos arrived and whether the arithmetic is right. */
+    bool echo;
+    bool has_psiz;
++   /* CSF TES emits exactly one record per live invocation, in draw order. */
++   bool linear_tes;
+ 
+    /* Where panvk_gs_push lives in the push-constant/FAU space. Added to every offsetof() so the
+     * pass does not need to know panvk's per-arch sysval layout. */
+diff --git a/src/panfrost/vulkan/panvk_nir_lower_gs.c b/src/panfrost/vulkan/panvk_nir_lower_gs.c
+index 9612904..ec9165c 100644
+--- a/src/panfrost/vulkan/panvk_nir_lower_gs.c
++++ b/src/panfrost/vulkan/panvk_nir_lower_gs.c
+@@ -378,8 +378,10 @@ load_indirect_inputs(nir_builder *b, const struct panvk_gs_lower_options *opts,
+    nir_def *min_addr = load_param_u64(b, opts, offsetof(struct panvk_gs_push, index_min));
+    nir_push_if(b, indexed);
+    nir_def *min_val = nir_load_global(b, 1, 32, min_addr, .align_mul = 4);
++   nir_push_else(b, NULL);
++   nir_def *zero = nir_imm_int(b, 0);
+    nir_pop_if(b, NULL);
+-   in.bias = nir_if_phi(b, min_val, nir_imm_int(b, 0));
++   in.bias = nir_if_phi(b, min_val, zero);
+ 
+    /* Instance Size, a "padded" count: (2 * odd + 1) << shift, shift in bits 0-4. */
+    nir_def *dcd = load_param_u64(b, opts, offsetof(struct panvk_gs_push, vertex_dcd));
+@@ -406,8 +408,10 @@ load_direct_bias(nir_builder *b, const struct panvk_gs_lower_options *opts, nir_
+    nir_def *min_addr = load_param_u64(b, opts, offsetof(struct panvk_gs_push, index_min));
+    nir_push_if(b, nir_iand(b, nir_ine_imm(b, min_addr, 0), nir_ine_imm(b, index_size, 0)));
+    nir_def *v = nir_load_global(b, 1, 32, min_addr, .align_mul = 4);
++   nir_push_else(b, NULL);
++   nir_def *zero = nir_imm_int(b, 0);
+    nir_pop_if(b, NULL);
+-   return nir_if_phi(b, v, nir_imm_int(b, 0));
++   return nir_if_phi(b, v, zero);
+ }
+ 
+ /*
+@@ -565,8 +569,10 @@ lower_per_vertex_input(nir_builder *b, nir_intrinsic_instr *intr,
+     * offset is PANVK_GS_SLOT_UNUSED and the buffer may not even exist. */
+    nir_push_if(b, nir_ine_imm(b, offset, PANVK_GS_SLOT_UNUSED));
+    nir_def *val = load_components(b, base, byte, intr->def.num_components, intr->def.bit_size);
++   nir_push_else(b, NULL);
++   nir_def *zero = nir_imm_zero(b, intr->def.num_components, intr->def.bit_size);
+    nir_pop_if(b, NULL);
+-   return nir_if_phi(b, val, nir_imm_zero(b, intr->def.num_components, intr->def.bit_size));
++   return nir_if_phi(b, val, zero);
+ }
+ 
+ /* Output vertex slot counter of stream s, the address of entry `entry` of stream s's index list
+@@ -726,7 +732,7 @@ lower_emit_vertex(nir_builder *b, nir_intrinsic_instr *intr, struct lower_gs_sta
+ 
+       /* Points: nir_lower_gs_intrinsics removes EndPrimitive outright, since every vertex is a
+        * complete point, so the point is recorded here -- its index is its own slot. */
+-      if (opts->output_verts_per_prim == 1) {
++      if (opts->output_verts_per_prim == 1 && !opts->linear_tes) {
+          nir_def *addr = nir_iadd(b, st->out_index,
+                                   nir_u2u64(b, nir_imul_imm(b, nir_iadd(b, st->out_idx_base,
+                                                                         counter), 4)));
+@@ -1114,7 +1120,12 @@ panvk_nir_lower_gs(struct nir_shader *nir, const struct panvk_gs_lower_options *
+    st.instance = nir_udiv(&b, prim_global, ppi);
+    st.prim_id = nir_isub(&b, prim_global, nir_imul(&b, st.instance, ppi));
+ 
+-   emit_degenerate_fill(&b, &st);
++   /* panvk_nir_tes_to_gs appends one unconditional EmitVertex. The
++    * indirect draw and any following GS consume only the live prefix.
++    * There are no holes to initialize or identity indices to produce.
++    */
++   if (!opts->linear_tes)
++      emit_degenerate_fill(&b, &st);
+ 
+    /* Invocation 0 tells the tiler how many indices there really are (stored minus one). No
+     * primitive at all still leaves one degenerate one to draw. */
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index 21c0b11..fc02363 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -653,7 +653,7 @@ panvk_physical_device_init(struct panvk_physical_device *device,
+    panvk_arch_dispatch(arch, get_physical_device_features, instance,
+                        device, &supported_features);
+ 
+-   mesa_logi("VegaVK v1.4.1 arch=%u rt_fix=%u sparse=%u lazy=%u bind_skip=%u placed=%u cached_coh=%u",
++   mesa_logi("VegaVK v1.4.5 arch=%u rt_fix=%u sparse=%u lazy=%u bind_skip=%u placed=%u cached_coh=%u",
+              arch, device->vega_rt_fix, supported_features.sparseBinding,
+              panvk_lazy_inval_enabled(), panvk_bind_skip_enabled(),
+              supported_features.memoryMapPlaced, (unsigned)device->kmod.dev->props.cached_coherent_bos);
+@@ -784,7 +784,9 @@ panvk_GetPhysicalDeviceQueueFamilyProperties2(
+ 
+    for (uint32_t family = 0; family < ARRAY_SIZE(qfamily_props); family++) {
+       if (family == PANVK_QUEUE_FAMILY_BIND &&
+-          !physical_device->vk.supported_features.sparseBinding)
++          (!physical_device->vk.supported_features.sparseBinding ||
++           (pan_kmod_dev_is_kbase(physical_device->kmod.dev) &&
++            !debug_get_bool_option("PANVK_BIND_QUEUE_FAMILY", false))))
+          break;
+ 
+       vk_outarray_append_typed(VkQueueFamilyProperties2, &out, p) {
+diff --git a/src/panfrost/vulkan/panvk_shader.h b/src/panfrost/vulkan/panvk_shader.h
+index a26c0c6..37f069f 100644
+--- a/src/panfrost/vulkan/panvk_shader.h
++++ b/src/panfrost/vulkan/panvk_shader.h
+@@ -28,7 +28,11 @@
+ extern const struct vk_device_shader_ops panvk_per_arch(device_shader_ops);
+ 
+ #define MAX_RTS 8
++#if PAN_ARCH >= 12
++#define MAX_VS_ATTRIBS 32
++#else
+ #define MAX_VS_ATTRIBS 16
++#endif
+ 
+ #if PAN_ARCH < 9
+ 
+@@ -437,10 +441,15 @@ struct panvk_shader_variant {
+ 
+       struct {
+          struct pan_earlyzs_lut earlyzs_lut;
++         struct pan_earlyzs_lut earlyzs_no_discard_lut;
+          uint32_t input_attachment_read;
+          uint32_t tile_image_color_read;
+          bool tile_image_z_read;
+          bool tile_image_s_read;
++         bool app_can_discard;
++         bool lowered_clip_cull;
++         bool lowered_vp_scissor;
++         bool lowered_depth_bounds;
+       } fs;
+    };
+ 
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+index f01172a..96d0929 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+@@ -519,10 +519,19 @@ render_state_set_zs_attachments(struct panvk_cmd_buffer *cmdbuf,
+    }
+ 
+    if (interleaved_zs) {
+-      /* Store both Z and S together */
+-      struct panvk_image_view *iview = z_iview ? z_iview : s_iview;
+-      render->z_pview.store = get_zs_pan_image_view(iview);
+-      render->fb.store.zs = pan_fb_store_iview(&render->z_pview.store);
++      /* A packed surface needs one joint store if either aspect must
++       * survive. Keep the spill target above for intermediate renders.
++       */
++      const bool discard_both =
++         PAN_ARCH >= 10 && z_att && s_att &&
++         z_att->storeOp != VK_ATTACHMENT_STORE_OP_STORE &&
++         s_att->storeOp != VK_ATTACHMENT_STORE_OP_STORE &&
++         !z_resolve.dst_iview && !s_resolve.dst_iview && !z_ms2ss && !s_ms2ss;
++      if (!discard_both) {
++         struct panvk_image_view *iview = z_iview ? z_iview : s_iview;
++         render->z_pview.store = get_zs_pan_image_view(iview);
++         render->fb.store.zs = pan_fb_store_iview(&render->z_pview.store);
++      }
+ 
+       /* It's probably possible to make resolve shaders work with interleaved
+        * Z/S but it's tricky at best.  For now, skip this optimization in the
+diff --git a/src/panfrost/vulkan/panvk_vX_device.c b/src/panfrost/vulkan/panvk_vX_device.c
+index 02f585d..de97633 100644
+--- a/src/panfrost/vulkan/panvk_vX_device.c
++++ b/src/panfrost/vulkan/panvk_vX_device.c
+@@ -853,6 +853,15 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
+    if (result != VK_SUCCESS)
+       goto err_free_draw_ctx;
+    panvk_bc_emu_device_init(device);
++#if PAN_ARCH >= 10
++   if (debug_get_bool_option("VEGAVK_MRT_STATS", false)) {
++      mesa_logi("VegaVK dev features: depthBounds=%u clip=%u cull=%u multiVp=%u",
++                device->vk.enabled_features.depthBounds,
++                device->vk.enabled_features.shaderClipDistance,
++                device->vk.enabled_features.shaderCullDistance,
++                device->vk.enabled_features.multiViewport);
++   }
++#endif
+ 
+ #if PAN_ARCH < 9
+    /* Always, not only with nullDescriptor: a few KB, and an application that binds null without
+diff --git a/src/panfrost/vulkan/panvk_vX_nir_lower_descriptors.c b/src/panfrost/vulkan/panvk_vX_nir_lower_descriptors.c
+index bd7fd78..29d179f 100644
+--- a/src/panfrost/vulkan/panvk_vX_nir_lower_descriptors.c
++++ b/src/panfrost/vulkan/panvk_vX_nir_lower_descriptors.c
+@@ -1349,7 +1349,7 @@ create_copy_table(nir_shader *nir, struct lower_desc_ctx *ctx)
+    switch (nir->info.stage) {
+    case MESA_SHADER_VERTEX:
+       /* Dummy sampler comes after the vertex attributes. */
+-      dummy_sampler_idx = 16;
++      dummy_sampler_idx = MAX_VS_ATTRIBS;
+       break;
+    case MESA_SHADER_FRAGMENT:
+       /* Dummy sampler comes after the varyings. */
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index 792889d..8d40bf1 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -593,6 +593,10 @@ vk_format_is_f16_export_safe(VkFormat vkfmt)
+    case VK_FORMAT_R16_SFLOAT:
+    case VK_FORMAT_R16G16_SFLOAT:
+    case VK_FORMAT_R16G16B16A16_SFLOAT:
++#if PAN_ARCH >= 10
++   case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
++   case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
++#endif
+       return true;
+    default:
+       break;
+@@ -685,9 +689,10 @@ vs_may_draw_polygon_mode(const struct vk_features *features,
+ }
+ 
+ static bool
+-fs_may_depth_bounds(const struct vk_graphics_pipeline_state *state)
++fs_may_depth_bounds(const struct vk_features *features,
++                    const struct vk_graphics_pipeline_state *state)
+ {
+-   if (PAN_ARCH < 9)
++   if (PAN_ARCH < 9 || (features && !features->depthBounds))
+       return false;
+    if (!state || !state->ds)
+       return true;
+@@ -744,7 +749,7 @@ panvk_hash_state(struct vk_physical_device *device,
+    _mesa_blake3_update(&blake3_ctx, &mediump_16bit, sizeof(mediump_16bit));
+ 
+    if (PAN_ARCH >= 9 && (stages & VK_SHADER_STAGE_FRAGMENT_BIT)) {
+-      const bool depth_bounds = fs_may_depth_bounds(state);
++      const bool depth_bounds = fs_may_depth_bounds(enabled_features, state);
+       const bool multi_vp = fs_may_multi_viewport(enabled_features, state);
+       _mesa_blake3_update(&blake3_ctx, &depth_bounds, sizeof(depth_bounds));
+       _mesa_blake3_update(&blake3_ctx, &multi_vp, sizeof(multi_vp));
+@@ -1933,6 +1938,12 @@ panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
+ 
+    case MESA_SHADER_FRAGMENT:
+       shader->fs.earlyzs_lut = pan_earlyzs_analyze(&shader->info, PAN_ARCH);
++      {
++         struct pan_shader_info no_disc = shader->info;
++         no_disc.fs.can_discard = false;
++         no_disc.fs.sidefx = no_disc.writes_global;
++         shader->fs.earlyzs_no_discard_lut = pan_earlyzs_analyze(&no_disc, PAN_ARCH);
++      }
+       break;
+ 
+    default:
+@@ -2593,6 +2604,30 @@ nir_reads_instance_or_draw_id(const nir_shader *nir)
+           BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_DRAW_ID);
+ }
+ 
++static bool
++panvk_nir_has_discard(const nir_shader *nir)
++{
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++            const nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
++            switch (intrin->intrinsic) {
++            case nir_intrinsic_demote:
++            case nir_intrinsic_demote_if:
++            case nir_intrinsic_terminate:
++            case nir_intrinsic_terminate_if:
++               return true;
++            default:
++               break;
++            }
++         }
++      }
++   }
++   return false;
++}
++
+ static VkResult
+ panvk_compile_shader(struct panvk_device *dev,
+                      struct vk_shader_compile_info *info,
+@@ -2728,8 +2763,18 @@ panvk_compile_shader(struct panvk_device *dev,
+          struct panvk_shader_variant *variant = &shader->variants[v];
+          variant->gs.vs_clip_space = inputs.vs_keep_clip_space;
+          /* v9+: the vertex shader of a geometry shader pipeline feeds no fragment shader. */
+-         variant->gs.vs_clip_count = PAN_ARCH >= 9 && feeds_emulation ? 0 : clip_count;
+-         variant->gs.vs_cull_count = PAN_ARCH >= 9 && feeds_emulation ? 0 : cull_count;
++         unsigned eff_clip = clip_count;
++         unsigned eff_cull = cull_count;
++         if (PAN_ARCH >= 10 &&
++             !(info->nir->info.outputs_written &
++               (VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1)))
++            eff_clip = 0;
++         if (PAN_ARCH >= 10 &&
++             !(info->nir->info.outputs_written &
++               (VARYING_BIT_CULL_DIST0 | VARYING_BIT_CULL_DIST1)))
++            eff_cull = 0;
++         variant->gs.vs_clip_count = PAN_ARCH >= 9 && feeds_emulation ? 0 : eff_clip;
++         variant->gs.vs_cull_count = PAN_ARCH >= 9 && feeds_emulation ? 0 : eff_cull;
+          if (xfb_pt) {
+             variant->gs.vs_xfb_size = nir_xfb_info_size(info->nir->xfb_info->output_count);
+             memcpy(variant->gs.vs_xfb_info, info->nir->xfb_info, variant->gs.vs_xfb_size);
+@@ -2779,7 +2824,7 @@ panvk_compile_shader(struct panvk_device *dev,
+           */
+          nir_foreach_shader_in_variable(var, nir) {
+             assert(var->data.location >= VERT_ATTRIB_GENERIC0 &&
+-                   var->data.location <= VERT_ATTRIB_GENERIC15);
++                   var->data.location < VERT_ATTRIB_GENERIC0 + MAX_VS_ATTRIBS);
+             var->data.driver_location =
+                var->data.location - VERT_ATTRIB_GENERIC0;
+          }
+@@ -2884,6 +2929,17 @@ panvk_compile_shader(struct panvk_device *dev,
+                &variant->fs.tile_image_z_read,
+                &variant->fs.tile_image_s_read);
+ 
++      if (PAN_ARCH >= 10 && nir->info.fs.uses_discard) {
++         for (unsigned iter = 0; iter < 4; iter++) {
++            bool progress = false;
++            NIR_PASS(progress, nir, nir_opt_constant_folding);
++            NIR_PASS(progress, nir, nir_opt_dead_cf);
++            if (!progress)
++               break;
++         }
++      }
++      variant->fs.app_can_discard = panvk_nir_has_discard(nir);
++
+       /* Clip and cull distances, see panvk_nir_lower_clip_cull_fs. Unknown counts (a fragment
+        * shader compiled on its own) test all 8 as clip distances, when the application may
+        * use them at all. */
+@@ -2893,16 +2949,19 @@ panvk_compile_shader(struct panvk_device *dev,
+          prev_clip_count = may_clip ? 8 : 0;
+          prev_cull_count = 0;
+       }
+-      NIR_PASS(_, nir, panvk_nir_lower_clip_cull_fs, prev_clip_count, prev_cull_count);
++      variant->fs.lowered_clip_cull = false;
++      NIR_PASS(variant->fs.lowered_clip_cull, nir, panvk_nir_lower_clip_cull_fs, prev_clip_count, prev_cull_count);
+       NIR_PASS(_, nir, panvk_nir_lower_viewport_index_fs, prev_gs_viewport);
+       const bool need_vp_scissor =
+          prev_gs_viewport > 0 ||
+          (prev_gs_viewport < 0 &&
+           fs_may_multi_viewport(&dev->vk.enabled_features, state));
++      variant->fs.lowered_vp_scissor = false;
+       if (need_vp_scissor)
+-         NIR_PASS(_, nir, panvk_nir_lower_viewport_scissor_fs);
+-      if (fs_may_depth_bounds(state))
+-         NIR_PASS(_, nir, panvk_nir_lower_depth_bounds_fs);
++         NIR_PASS(variant->fs.lowered_vp_scissor, nir, panvk_nir_lower_viewport_scissor_fs);
++      variant->fs.lowered_depth_bounds = false;
++      if (fs_may_depth_bounds(&dev->vk.enabled_features, state))
++         NIR_PASS(variant->fs.lowered_depth_bounds, nir, panvk_nir_lower_depth_bounds_fs);
+ 
+       /* Lower input intrinsics for fragment shaders early to get the max
+        * number of varying loads, as this number is required during descriptor
+@@ -3228,6 +3287,7 @@ panvk_compile_shader(struct panvk_device *dev,
+ #endif
+ 
+       const struct panvk_gs_lower_options tes_opts = {
++         .linear_tes = PAN_ARCH >= 10 && !xfb_dwords,
+          .stream_mask = 1,
+          .input_verts_per_prim = 1,
+          .output_verts_per_prim = 1,
+@@ -3558,6 +3618,12 @@ panvk_deserialize_shader_variant(struct vk_device *vk_dev,
+ 
+    case MESA_SHADER_FRAGMENT:
+       shader->fs.earlyzs_lut = pan_earlyzs_analyze(&shader->info, PAN_ARCH);
++      {
++         struct pan_shader_info no_disc = shader->info;
++         no_disc.fs.can_discard = false;
++         no_disc.fs.sidefx = no_disc.writes_global;
++         shader->fs.earlyzs_no_discard_lut = pan_earlyzs_analyze(&no_disc, PAN_ARCH);
++      }
+       blob_copy_bytes(blob, &shader->fs.input_attachment_read,
+                       sizeof(shader->fs.input_attachment_read));
+       blob_copy_bytes(blob, &shader->fs.tile_image_color_read,
+@@ -3566,6 +3632,14 @@ panvk_deserialize_shader_variant(struct vk_device *vk_dev,
+                       sizeof(shader->fs.tile_image_z_read));
+       blob_copy_bytes(blob, &shader->fs.tile_image_s_read,
+                       sizeof(shader->fs.tile_image_s_read));
++      blob_copy_bytes(blob, &shader->fs.app_can_discard,
++                      sizeof(shader->fs.app_can_discard));
++      blob_copy_bytes(blob, &shader->fs.lowered_clip_cull,
++                      sizeof(shader->fs.lowered_clip_cull));
++      blob_copy_bytes(blob, &shader->fs.lowered_vp_scissor,
++                      sizeof(shader->fs.lowered_vp_scissor));
++      blob_copy_bytes(blob, &shader->fs.lowered_depth_bounds,
++                      sizeof(shader->fs.lowered_depth_bounds));
+       break;
+ 
+    default:
+@@ -3737,6 +3811,14 @@ panvk_shader_serialize_variant(struct vk_device *vk_dev,
+                        sizeof(shader->fs.tile_image_z_read));
+       blob_write_bytes(blob, &shader->fs.tile_image_s_read,
+                        sizeof(shader->fs.tile_image_s_read));
++      blob_write_bytes(blob, &shader->fs.app_can_discard,
++                       sizeof(shader->fs.app_can_discard));
++      blob_write_bytes(blob, &shader->fs.lowered_clip_cull,
++                       sizeof(shader->fs.lowered_clip_cull));
++      blob_write_bytes(blob, &shader->fs.lowered_vp_scissor,
++                       sizeof(shader->fs.lowered_vp_scissor));
++      blob_write_bytes(blob, &shader->fs.lowered_depth_bounds,
++                       sizeof(shader->fs.lowered_depth_bounds));
+       break;
+ 
+    default:

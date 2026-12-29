@@ -1,3 +1,6 @@
+# VegaVK v1.4.5 (2026-12-28)
+e9e307b0d906355a6b7a4bf1139795c85629d3ee3f4865accea59fc31606be24  VegaVK-v1.4.5-Universal-CSF.zip
+16d112f7b3b612753534960d62806c213ff939b86d3a9d8766ebfa1c83cbd02b  libvulkan_panfrost.so
 # VegaVK v1.4.1 (2026-12-27)
 2be3a865872b4d729f2897fb26de6d1504ee3569c9686ee0e96c8e95b08f3201  VegaVK-v1.4.1-Universal-CSF.zip
 c97cc82afe0b655acdc98d7c9845e16a6081ec6926e4822f4b02a5ffc87a5d7a  libvulkan_panfrost.so

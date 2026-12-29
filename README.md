@@ -5,13 +5,13 @@
 **Mesa 27.0-devel PanVK driver for Arm Mali Valhall / CSF (`v10–v14`)**  
 *POCO X7 Pro · Mali-G720 MC7 · MT6899 · Android 17 · `mali_kbase` r49*
 
-[![Latest Release](docs/badges/release-v1.4.1.svg)](https://github.com/DavidVega707/VegaVK/releases/tag/v1.4.1)
-[![Vulkan](docs/badges/vulkan-1.4.363.svg)](docs/v1.4.1_release_notes.md)
+[![Latest Release](docs/badges/release-v1.4.5.svg)](https://github.com/DavidVega707/VegaVK/releases/tag/v1.4.5)
+[![Vulkan](docs/badges/vulkan-1.4.363.svg)](docs/v1.4.5_release_notes.md)
 [![Mesa](docs/badges/mesa-27.0-devel.svg)](https://github.com/DavidVega707/mali-panvk)
 [![License: MIT](docs/badges/license-MIT.svg)](LICENSE)
 
-[**Download v1.4.1**](https://github.com/DavidVega707/VegaVK/releases/tag/v1.4.1) ·
-[**Release Notes**](docs/v1.4.1_release_notes.md) ·
+[**Download v1.4.5**](https://github.com/DavidVega707/VegaVK/releases/tag/v1.4.5) ·
+[**Release Notes**](docs/v1.4.5_release_notes.md) ·
 [**Changelog**](CHANGELOG.md) ·
 [**Patches**](patches/README.md) ·
 [**Source**](https://github.com/DavidVega707/mali-panvk)
@@ -24,9 +24,9 @@
 
 | File | Vulkan | Page align | Source |
 | :--- | :---: | :---: | :--- |
-| [`VegaVK-v1.4.1-Universal-CSF.zip`](https://github.com/DavidVega707/VegaVK/releases/download/v1.4.1/VegaVK-v1.4.1-Universal-CSF.zip) | `1.4.363` | `16 KiB` | [`v1.4.1`](https://github.com/DavidVega707/mali-panvk/tree/v1.4.1) |
+| [`VegaVK-v1.4.5-Universal-CSF.zip`](https://github.com/DavidVega707/VegaVK/releases/download/v1.4.5/VegaVK-v1.4.5-Universal-CSF.zip) | `1.4.363` | `16 KiB` | [`v1.4.5`](https://github.com/DavidVega707/mali-panvk/tree/v1.4.5) |
 
-Older releases: [`v1.4`](docs/v1.4_release_notes.md), [`v1.3.0`](docs/v1.3.0_release_notes.md).
+Older releases: [`v1.4.1`](docs/v1.4.1_release_notes.md), [`v1.4`](docs/v1.4_release_notes.md), [`v1.3.0`](docs/v1.3.0_release_notes.md).
 
 ## GPUs
 
@@ -40,17 +40,18 @@ Older releases: [`v1.4`](docs/v1.4_release_notes.md), [`v1.3.0`](docs/v1.3.0_rel
 
 JM GPUs (`v6–v9`: G31, G51, G52, G72, G76, G57, G68, G77, G78) aren't targeted here; use `faux123 v2.0.0` or `malisx2` on those.
 
-## What changed in v1.4.1
+## What changed in v1.4.5
 
-- Fixed `vkd3d_heap` fork deadlocks (`util_queue` pid guard + `pthread_atfork` for Android option cache).
-- Fixed `shader_arith` (`subgroup_size_control`) by keeping integer `RelaxedPrecision` ops 32-bit.
-- Fixed `draw_params` by extending vertex pulling to 8-bit indices and indexed `vs_writes_memory`.
-- Changed `deviceName` from `PanVK-<model> MC<n>` to `Mali-<model> MC<n>`.
-- Optimized `BC2/BC3 -> ASTC` (`0` TLS, `0` spills, `~3.8x` faster `BC3`), `BC7 -> ASTC` (`0` TLS, `0` spills), and Valhall v12 C compiler `rc9` (`ASTC7` spills `1,577` -> `577`, waits `-51.2%`).
-- Added opt-in `PANVK_HDR_LAYOUT` (default `0`). Safe default `PANVK_BC_LAZY_POST=0`.
+- Generalized Mali-G720 optimizations across Universal CSF (`v10–v14`).
+- Unlocked untouched MRT store skipping (`0%` -> `86.6%` skipped RTs in Elden Native).
+- Accurate Early-Z discard tracking (`discard` `100%` -> `44.2%`, `updateLate` `99.993%` -> `47.4%`).
+- Hardware FPK + partial-MRT FPK unlock (`0%` -> `43.0%`, `155,996 / 362,371` DCDs).
+- `A2B10G10R10` / `A2R10G10B10` UNORM FP16 color export (`-60%` export `MOV`s).
+- `maxVertexInputAttributes = 32` on `v12–v14` (matching `maxVertexInputBindings = 32`, unlocking `DM_VK_INSTANCE=1`).
+- Valhall C compiler flow scheduling, `STORE_I128` TLS grouping, and bitwise/UBO overlap passes (`ASTC7` waits `-21.5%`, real Elden shaders `-13.3%` instr / `-48.8%` imm waits).
 - Built with C only (no Kraid/Rust).
 
-Full details: [`docs/v1.4.1_release_notes.md`](docs/v1.4.1_release_notes.md).
+Full details: [`docs/v1.4.5_release_notes.md`](docs/v1.4.5_release_notes.md).
 
 ## Results
 

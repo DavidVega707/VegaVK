@@ -2,6 +2,16 @@
 
 All notable changes to **VegaVK** (`Mali-G720 MC7` / `MT6899` / `mali_kbase` r49).
 
+## `v1.4.5` — 2026-12-28
+
+Mesa 27.0-devel Universal CSF (`v10–v14`), based on `v1.4.1` (`d068a17`). C-only build, Vulkan `1.4.363`, `16 KiB` aligned. See [`docs/v1.4.5_release_notes.md`](docs/v1.4.5_release_notes.md).
+
+- Generalized all Mali-G720 `rc1–rc11` optimizations to Universal CSF (`arch >= 10`, with `MAX_VS_ATTRIBS = 32` on `PAN_ARCH >= 12`).
+- Valhall C compiler: flow scheduling, `STORE_I128` TLS grouping (`ASTC7` waits `-21.5%`), bitwise/shift/UBO overlap (`-13.3%` instr / `-48.8%` imm waits on 16 real shaders), stale `uses_discard` cleanup.
+- Rendering pipeline: untouched MRT store skip (`86.6%` skipped), accurate Early-Z discard tracking (`discard 100% -> 44.2%`, `updateLate 99.993% -> 47.4%`), hardware FPK + partial-MRT FPK unlock (`0% -> 43.0%`), `A2B10G10R10` / `A2R10G10B10` UNORM FP16 export (`-60%` export `MOV`s), discard both Z/S when not stored, single `kbase` queue family.
+- Exposed `maxVertexInputAttributes = 32` on `v12–v14` (enables `DM_VK_INSTANCE=1` in Elden Native).
+- Elden Native `720p`: `7.40 fps` / `123.1 ms` (`v1.4.4`) -> `10.0 fps` / `86.5 ms` (`75%`) and `10.9–11.9 fps` / `73.0–79.9 ms` (`62.5%`). 6 hardware probes `PASS` (`fails=0`, `DUMP=0`).
+
 ## `v1.4.1` — 2026-12-27
 
 Mesa 27.0-devel Universal CSF (`v10–v14`), based on `v1.4` (`f9c7a76`). C-only build, Vulkan `1.4.363`, `16 KiB` aligned. See [`docs/v1.4.1_release_notes.md`](docs/v1.4.1_release_notes.md).
