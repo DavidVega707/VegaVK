@@ -238,9 +238,9 @@ jobs:
           NDK_PREBUILT="$HOME/android-ndk-${NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64"
           NDK_BIN="${NDK_PREBUILT}/bin"
           NDK_SYSROOT="${NDK_PREBUILT}/sysroot"
-          NDK_CLANG_INC="$(ls -d "${NDK_PREBUILT}"/lib/clang/*/include 2>/dev/null | sort -V | tail -n 1)"
-          if [ -z "${NDK_CLANG_INC}" ] || [ ! -d "${NDK_CLANG_INC}" ]; then
-            echo "::error::Could not locate NDK clang resource include dir under ${NDK_PREBUILT}/lib/clang/*/include" >&2
+          NDK_CLANG_RES="$(ls -d "${NDK_PREBUILT}"/lib/clang/* 2>/dev/null | sort -V | tail -n 1)"
+          if [ -z "${NDK_CLANG_RES}" ] || [ ! -d "${NDK_CLANG_RES}/include" ]; then
+            echo "::error::Could not locate NDK clang resource dir under ${NDK_PREBUILT}/lib/clang/*" >&2
             exit 1
           fi
           HOST_BIN="$PWD/mesa-src/build-host/bin"
@@ -259,7 +259,7 @@ jobs:
 
           [properties]
           pkg_config_libdir = ['${PWD}/pkgconfig-empty']
-          bindgen_clang_arguments = ['-target', 'aarch64-linux-android${ANDROID_API}', '--sysroot', '${NDK_SYSROOT}', '-isystem', '${NDK_CLANG_INC}']
+          bindgen_clang_arguments = ['-target', 'aarch64-linux-android${ANDROID_API}', '--sysroot', '${NDK_SYSROOT}', '-resource-dir', '${NDK_CLANG_RES}']
 
           [built-in options]
           c_link_args = ['-Wl,-z,max-page-size=16384']
