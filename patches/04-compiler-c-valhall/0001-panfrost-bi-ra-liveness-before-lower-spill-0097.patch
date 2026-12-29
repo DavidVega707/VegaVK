@@ -1,0 +1,16 @@
+diff --git a/src/panfrost/compiler/bifrost/bi_ra.c b/src/panfrost/compiler/bifrost/bi_ra.c
+index 51c65dc..dddfda1 100644
+--- a/src/panfrost/compiler/bifrost/bi_ra.c
++++ b/src/panfrost/compiler/bifrost/bi_ra.c
+@@ -2109,6 +2109,11 @@ bi_register_allocate(bi_context *ctx)
+          bi_spill_ssa(ctx, spill_to);
+          if (ctx->arch == 12 && spill_count >= 16)
+             bi_pack_tls_literals(ctx);
++         if (ctx->ssa_alloc <= 1024 && ctx->num_blocks <= 64) {
++            bi_compute_liveness_ssa(ctx);
++            min_regs = bi_calc_register_demand(ctx);
++            have_min_regs = true;
++         }
+          spill_count += bi_lower_spill(ctx, spill_count);
+ 
+          /* By default, we use packed TLS addressing on Valhall.

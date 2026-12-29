@@ -1,0 +1,378 @@
+name: Build VegaVK (C & Kraid)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mesa_repo:
+        description: "Mesa / PanVK repository URL (empty = sources.lock MESA_FORK_REPO)"
+        required: false
+        default: ""
+      mesa_ref:
+        description: "Branch, tag, or commit SHA (empty = sources.lock MESA_FORK_BASE_COMMIT)"
+        required: false
+        default: ""
+      version_tag:
+        description: "Package version label (empty = sources.lock VEGAVK_VERSION)"
+        required: false
+        default: ""
+      apply_patch_stack:
+        description: "Apply patches/01..06 modular stack (empty = auto: true for C on pinned sources.lock commit)"
+        required: false
+        default: ""
+  push:
+    paths:
+      - ".github/workflows/build-vegavk.yml"
+      - "sources.lock"
+      - "patches/**"
+  pull_request:
+    paths:
+      - ".github/workflows/build-vegavk.yml"
+      - "sources.lock"
+      - "patches/**"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [c, kraid]
+
+    env:
+      NDK_VERSION: r27c
+      NDK_URL: https://dl.google.com/android/repository/android-ndk-r27c-linux.zip
+      ANDROID_API: 31
+      INPUT_MESA_REPO: ${{ github.event.inputs.mesa_repo }}
+      INPUT_MESA_REF: ${{ github.event.inputs.mesa_ref }}
+      INPUT_VERSION_TAG: ${{ github.event.inputs.version_tag }}
+      INPUT_APPLY_PATCH_STACK: ${{ github.event.inputs.apply_patch_stack }}
+
+    steps:
+      - name: Checkout VegaVK repository
+        uses: actions/checkout@v4
+
+      - name: Load defaults from sources.lock
+        run: |
+          # shellcheck source=sources.lock
+          . ./sources.lock
+          RESOLVED_REPO="${INPUT_MESA_REPO:-${MESA_FORK_REPO}}"
+          if [ -n "${INPUT_MESA_REF}" ]; then
+            RESOLVED_REF="${INPUT_MESA_REF}"
+          elif [ "${{ matrix.variant }}" = "kraid" ] && [ -n "${MESA_FORK_KRAID_COMMIT:-}" ]; then
+            RESOLVED_REF="${MESA_FORK_KRAID_COMMIT}"
+          else
+            RESOLVED_REF="${MESA_FORK_BASE_COMMIT}"
+          fi
+          RESOLVED_VER="${INPUT_VERSION_TAG:-${VEGAVK_VERSION}}"
+          if [ -n "${INPUT_APPLY_PATCH_STACK}" ]; then
+            RESOLVED_PATCH_STACK="${INPUT_APPLY_PATCH_STACK}"
+          else
+            RESOLVED_PATCH_STACK="false"
+          fi
+          {
+            echo "MESA_REPO=${RESOLVED_REPO}"
+            echo "MESA_REF=${RESOLVED_REF}"
+            echo "MESA_FORK_BASE_COMMIT=${MESA_FORK_BASE_COMMIT}"
+            echo "UPSTREAM_MESA_REPO=${UPSTREAM_MESA_REPO}"
+            echo "UPSTREAM_MESA_BRANCH=${UPSTREAM_MESA_BRANCH}"
+            echo "VERSION_TAG=${RESOLVED_VER}"
+            echo "APPLY_PATCH_STACK=${RESOLVED_PATCH_STACK}"
+            echo "NDK_VERSION=${ANDROID_NDK_VERSION}"
+            echo "NDK_URL=${ANDROID_NDK_URL}"
+            echo "ANDROID_API=${ANDROID_API_LEVEL}"
+          } >> "$GITHUB_ENV"
+          echo "Resolved config: repo=${RESOLVED_REPO} ref=${RESOLVED_REF} version=${RESOLVED_VER} apply_patch_stack=${RESOLVED_PATCH_STACK}"
+
+      - name: Install host build dependencies
+        run: |
+          sudo apt-get update -qq
+          has_pkg() {
+            apt-cache policy "$1" 2>/dev/null | awk '/Candidate:/ && $2 != "(none)" {found=1} END {exit !found}'
+          }
+          LLVM_VER=""
+          for v in 18 19 17 16 15 14; do
+            if has_pkg "llvm-${v}-dev" \
+               && has_pkg "libclang-${v}-dev" \
+               && has_pkg "libclang-cpp${v}-dev" \
+               && has_pkg "libllvmspirvlib-${v}-dev"; then
+              LLVM_VER="$v"
+              break
+            fi
+          done
+          if [ -z "${LLVM_VER}" ]; then
+            echo "::error::Could not locate matching versioned llvm/libclang/libllvmspirvlib -dev packages in apt-cache" >&2
+            exit 1
+          fi
+          CLC_PKGS=("libclc-${LLVM_VER}-dev")
+          if has_pkg "libclc-${LLVM_VER}"; then
+            CLC_PKGS+=("libclc-${LLVM_VER}")
+          elif ! has_pkg "libclc-${LLVM_VER}-dev"; then
+            CLC_PKGS=("libclc-dev")
+          fi
+          echo "Resolved LLVM_VER=${LLVM_VER} (CLC_PKGS=${CLC_PKGS[*]})"
+          sudo apt-get install -y -qq \
+            build-essential pkg-config ninja-build bison flex glslang-tools \
+            python3-mako python3-yaml python3-pip \
+            "llvm-${LLVM_VER}-dev" "libclang-${LLVM_VER}-dev" "libclang-cpp${LLVM_VER}-dev" \
+            "${CLC_PKGS[@]}" "libllvmspirvlib-${LLVM_VER}-dev" spirv-tools \
+            libdrm-dev libexpat1-dev zlib1g-dev libelf-dev zip unzip curl
+          echo "/usr/lib/llvm-${LLVM_VER}/bin" >> "$GITHUB_PATH"
+          echo "LLVM_VER=${LLVM_VER}" >> "$GITHUB_ENV"
+          echo "LIBCLANG_PATH=/usr/lib/llvm-${LLVM_VER}/lib" >> "$GITHUB_ENV"
+          pip3 install --break-system-packages -q 'meson>=1.7.0'
+
+      - name: Cache Android NDK
+        id: cache-ndk
+        uses: actions/cache@v4
+        with:
+          path: ~/android-ndk-${{ env.NDK_VERSION }}
+          key: android-ndk-${{ env.NDK_VERSION }}-linux-x86_64
+
+      - name: Download Android NDK
+        if: steps.cache-ndk.outputs.cache-hit != 'true'
+        run: |
+          curl -sSL -o /tmp/ndk.zip "${NDK_URL}"
+          unzip -q /tmp/ndk.zip -d "$HOME"
+          rm -f /tmp/ndk.zip
+
+      - name: Setup Rust and bindgen-cli (Kraid variant)
+        if: matrix.variant == 'kraid'
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup target add aarch64-linux-android
+          NEED_BINDGEN=1
+          if command -v bindgen >/dev/null 2>&1; then
+            BG_VER="$(bindgen --version 2>/dev/null | awk '{print $2}')"
+            case "${BG_VER}" in
+              0.71.[1-9]*|0.72.[1-9]*|0.73.[2-9]*|0.7[4-9].*|0.[8-9][0-9].*|1.*)
+                NEED_BINDGEN=0
+                ;;
+            esac
+          fi
+          if [ "${NEED_BINDGEN}" = "1" ]; then
+            cargo install --locked --force bindgen-cli --version 0.72.1
+          fi
+          if [ -z "${LIBCLANG_PATH:-}" ] || [ ! -d "${LIBCLANG_PATH}" ]; then
+            LIBCLANG_SO="$(find /usr/lib -name 'libclang.so*' 2>/dev/null | head -n 1 || true)"
+            if [ -n "${LIBCLANG_SO}" ]; then
+              echo "LIBCLANG_PATH=$(dirname "${LIBCLANG_SO}")" >> "$GITHUB_ENV"
+            fi
+          fi
+          rustc --version
+          bindgen --version
+
+      - name: Checkout Mesa PanVK source
+        run: |
+          git init mesa-src
+          git -C mesa-src remote add origin "${MESA_REPO}"
+          git -C mesa-src fetch --depth 1 origin "${MESA_REF}"
+          git -C mesa-src checkout --detach FETCH_HEAD
+          git -C mesa-src rev-parse HEAD
+
+      - name: Apply modular patch stack (optional)
+        if: env.APPLY_PATCH_STACK == 'true'
+        run: |
+          bash patches/apply-stack.sh mesa-src
+
+      - name: Pre-flight Kraid Rust source check
+        if: matrix.variant == 'kraid'
+        run: |
+          if [ ! -f mesa-src/src/panfrost/compiler/kraid/meson.build ]; then
+            echo "::error::Kraid Rust compiler sources not found at mesa-src/src/panfrost/compiler/kraid/meson.build." >&2
+            echo "Checked-out repo/ref: ${MESA_REPO} @ ${MESA_REF}" >&2
+            echo "The pinned fork base commit (${MESA_FORK_BASE_COMMIT}) does not include Kraid .rs sources." >&2
+            echo "Re-run workflow_dispatch with mesa_repo=${UPSTREAM_MESA_REPO} and mesa_ref=${UPSTREAM_MESA_BRANCH} (or a Kraid-enabled fork ref)." >&2
+            exit 1
+          fi
+          echo "PASS: Kraid Rust sources present (mesa-src/src/panfrost/compiler/kraid/meson.build)"
+
+      - name: Cache Meson subprojects
+        uses: actions/cache@v4
+        with:
+          path: mesa-src/subprojects/packagecache
+          key: meson-subprojects-${{ matrix.variant }}-${{ hashFiles('mesa-src/subprojects/*.wrap') }}
+          restore-keys: meson-subprojects-${{ matrix.variant }}-
+
+      - name: Download Meson subprojects
+        run: |
+          meson subprojects download -C mesa-src expat libdrm zlib
+          if [ "${{ matrix.variant }}" = "kraid" ]; then
+            meson subprojects download -C mesa-src
+          fi
+
+      - name: Build host compiler tools (mesa_clc, vtn_bindgen2, panfrost_compile)
+        run: |
+          meson setup mesa-src/build-host mesa-src \
+            -Dbuildtype=release \
+            -Dmesa-clc=enabled \
+            -Dprecomp-compiler=enabled \
+            -Dvulkan-drivers=panfrost \
+            -Dgallium-drivers= \
+            -Dplatforms= \
+            -Dllvm=enabled \
+            -Dgles1=disabled \
+            -Dgles2=disabled \
+            -Degl=disabled \
+            -Dglx=disabled \
+            -Dgbm=disabled \
+            -Dtools= \
+            -Dvideo-codecs= \
+            -Dpanfrost-rust=false
+          ninja -C mesa-src/build-host -j"$(nproc)" \
+            src/compiler/clc/mesa_clc \
+            src/compiler/clc/vtn_bindgen2 \
+            src/panfrost/clc/panfrost_compile
+          mkdir -p mesa-src/build-host/bin
+          cp mesa-src/build-host/src/compiler/clc/mesa_clc mesa-src/build-host/bin/mesa_clc
+          cp mesa-src/build-host/src/compiler/clc/vtn_bindgen2 mesa-src/build-host/bin/vtn_bindgen2
+          cp mesa-src/build-host/src/panfrost/clc/panfrost_compile mesa-src/build-host/bin/panfrost_compile
+
+      - name: Generate Android ARM64 Meson cross-file
+        run: |
+          NDK_PREBUILT="$HOME/android-ndk-${NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64"
+          NDK_BIN="${NDK_PREBUILT}/bin"
+          NDK_SYSROOT="${NDK_PREBUILT}/sysroot"
+          NDK_CLANG_INC="$(ls -d "${NDK_PREBUILT}"/lib/clang/*/include 2>/dev/null | sort -V | tail -n 1)"
+          if [ -z "${NDK_CLANG_INC}" ] || [ ! -d "${NDK_CLANG_INC}" ]; then
+            echo "::error::Could not locate NDK clang resource include dir under ${NDK_PREBUILT}/lib/clang/*/include" >&2
+            exit 1
+          fi
+          HOST_BIN="$PWD/mesa-src/build-host/bin"
+          mkdir -p "$PWD/pkgconfig-empty"
+          cat > android-aarch64.ini <<EOF
+          [binaries]
+          c = '${NDK_BIN}/aarch64-linux-android${ANDROID_API}-clang'
+          cpp = '${NDK_BIN}/aarch64-linux-android${ANDROID_API}-clang++'
+          ar = '${NDK_BIN}/llvm-ar'
+          strip = '${NDK_BIN}/llvm-strip'
+          rust = ['rustc', '--target', 'aarch64-linux-android', '-C', 'linker=${NDK_BIN}/aarch64-linux-android${ANDROID_API}-clang']
+          pkg-config = 'pkg-config'
+          mesa_clc = '${HOST_BIN}/mesa_clc'
+          vtn_bindgen2 = '${HOST_BIN}/vtn_bindgen2'
+          panfrost_compile = '${HOST_BIN}/panfrost_compile'
+
+          [properties]
+          pkg_config_libdir = ['${PWD}/pkgconfig-empty']
+          bindgen_clang_arguments = ['-target', 'aarch64-linux-android${ANDROID_API}', '--sysroot', '${NDK_SYSROOT}', '-isystem', '${NDK_CLANG_INC}']
+
+          [built-in options]
+          c_link_args = ['-Wl,-z,max-page-size=16384']
+          cpp_link_args = ['-static-libstdc++', '-Wl,-z,max-page-size=16384']
+
+          [host_machine]
+          system = 'android'
+          cpu_family = 'aarch64'
+          cpu = 'aarch64'
+          endian = 'little'
+          EOF
+
+      - name: Configure and build Android libvulkan_panfrost.so
+        run: |
+          RUST_FLAG=$([ "${{ matrix.variant }}" = "kraid" ] && echo "true" || echo "false")
+          export PATH="$PWD/mesa-src/build-host/bin:$PATH"
+          export NIR_DEBUG=validate
+          EXTRA_C_ARGS=()
+          if [ "${{ matrix.variant }}" = "kraid" ]; then
+            EXTRA_C_ARGS+=(-Dc_args=-DVEGAVK_KRAID_DEFAULT_ON)
+          fi
+          meson setup mesa-src/build-android mesa-src \
+            --cross-file "$PWD/android-aarch64.ini" \
+            -Dbuildtype=release \
+            -Db_ndebug=true \
+            -Dplatforms=android \
+            -Dplatform-sdk-version="${ANDROID_API}" \
+            -Dandroid-stub=true \
+            -Dandroid-strict=false \
+            -Dandroid-libbacktrace=disabled \
+            -Dgallium-drivers= \
+            -Dvulkan-drivers=panfrost \
+            -Dvulkan-layers= \
+            -Dtools= \
+            -Dvideo-codecs= \
+            -Dglx=disabled \
+            -Dgbm=disabled \
+            -Degl=disabled \
+            -Dgles1=disabled \
+            -Dgles2=disabled \
+            -Dllvm=disabled \
+            -Dzstd=disabled \
+            -Dlmsensors=disabled \
+            -Dperfetto=false \
+            -Dmesa-clc=system \
+            -Dprecomp-compiler=system \
+            -Dallow-fallback-for=libdrm,perfetto \
+            -Dforce_fallback_for=expat,libdrm,zlib \
+            -Dlibdrm:default_library=static \
+            -Dexpat:default_library=static \
+            -Dzlib:default_library=static \
+            -Dpanfrost-rust="${RUST_FLAG}" \
+            "${EXTRA_C_ARGS[@]}"
+
+          if [ "${{ matrix.variant }}" = "c" ]; then
+            KRAID_HITS=$(grep -ci kraid mesa-src/build-android/build.ninja || true)
+            echo "KRAID_NINJA_HITS=${KRAID_HITS}"
+            test "${KRAID_HITS}" -eq 0
+          fi
+
+          ninja -C mesa-src/build-android -j"$(nproc)" src/panfrost/vulkan/libvulkan_panfrost.so
+
+      - name: Strip and verify ELF / PT_LOAD 0x4000 / SONAME
+        run: |
+          NDK_BIN="$HOME/android-ndk-${NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          mkdir -p out
+          cp mesa-src/build-android/src/panfrost/vulkan/libvulkan_panfrost.so out/libvulkan_panfrost.so
+          "${NDK_BIN}/llvm-strip" --strip-unneeded out/libvulkan_panfrost.so
+
+          "${NDK_BIN}/llvm-readelf" -h out/libvulkan_panfrost.so | tee /tmp/elf_hdr.txt
+          grep -q "ELF64" /tmp/elf_hdr.txt
+          grep -q "AArch64" /tmp/elf_hdr.txt
+
+          "${NDK_BIN}/llvm-readelf" -d out/libvulkan_panfrost.so | grep "SONAME" | tee /tmp/elf_soname.txt
+          grep -q "\[libvulkan_panfrost.so\]" /tmp/elf_soname.txt
+
+          "${NDK_BIN}/llvm-readelf" -l out/libvulkan_panfrost.so | grep -E "^[[:space:]]*LOAD" | tee /tmp/elf_load.txt
+          test -s /tmp/elf_load.txt
+          while read -r line; do
+            echo "$line" | grep -q "0x4000$" || { echo "FAIL PT_LOAD align: $line"; exit 1; }
+          done < /tmp/elf_load.txt
+          echo "PASS: ELF64 AArch64, SONAME=[libvulkan_panfrost.so], all PT_LOAD Align=0x4000"
+
+      - name: Package Adrenotools ZIP
+        run: |
+          VARIANT="${{ matrix.variant }}"
+          export LABEL=$([ "$VARIANT" = "kraid" ] && echo "Kraid" || echo "C")
+          export ZIP_NAME="VegaVK-${VERSION_TAG}-${LABEL}-Universal-CSF.zip"
+          python3 - <<'PY'
+          import json, os, zipfile
+          version_tag = os.environ["VERSION_TAG"]
+          label = os.environ["LABEL"]
+          zip_name = os.environ["ZIP_NAME"]
+          meta = {
+              "schemaVersion": 1,
+              "name": f"VegaVK {version_tag} ({label}, Universal CSF)",
+              "description": f"VegaVK {version_tag} Universal CSF ({label} build, Mali v10-v14, Vulkan 1.4.363, 16 KiB aligned).",
+              "author": "DavidVega707",
+              "packageVersion": version_tag,
+              "vendor": "Mesa",
+              "driverVersion": "Vulkan 1.4.363",
+              "minApi": 31,
+              "libraryName": "libvulkan_panfrost.so",
+          }
+          with zipfile.ZipFile(f"out/{zip_name}", "w", zipfile.ZIP_DEFLATED) as z:
+              z.writestr("meta.json", json.dumps(meta, indent=2) + "\n")
+              z.write("out/libvulkan_panfrost.so", "libvulkan_panfrost.so")
+              notice = "mesa-src/android/NOTICE.txt"
+              if os.path.exists(notice):
+                  z.write(notice, "NOTICE.txt")
+          PY
+          sha256sum "out/${ZIP_NAME}" > "out/${ZIP_NAME}.sha256"
+          cat "out/${ZIP_NAME}.sha256"
+
+      - name: Upload Adrenotools ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vegavk-${{ matrix.variant }}-${{ env.VERSION_TAG }}
+          path: |
+            out/VegaVK-*.zip
+            out/VegaVK-*.sha256

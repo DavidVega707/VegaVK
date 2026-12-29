@@ -1,0 +1,130 @@
+diff --git a/src/compiler/nir/nir_opt_large_constants.c b/src/compiler/nir/nir_opt_large_constants.c
+index 54fd2f7..39ad7e1 100644
+--- a/src/compiler/nir/nir_opt_large_constants.c
++++ b/src/compiler/nir/nir_opt_large_constants.c
+@@ -566,9 +566,18 @@ opt_large_constants_impl(nir_function_impl *impl,
+             src_deref = nir_src_as_deref(intrin->src[0]);
+             break;
+ 
+-         case nir_intrinsic_copy_deref:
++         case nir_intrinsic_copy_deref: {
+             assert(!"Lowering of copy_deref with large constants is prohibited");
+-            break;
++            for (unsigned s = 0; s < 2; s++) {
++               nir_deref_instr *deref = nir_src_as_deref(intrin->src[s]);
++               if (deref && nir_deref_mode_must_be(deref, nir_var_function_temp)) {
++                  nir_variable *var = nir_deref_instr_get_variable(deref);
++                  if (var != NULL)
++                     var_infos[var->index].is_constant = false;
++               }
++            }
++            continue;
++         }
+ 
+          default:
+             continue;
+diff --git a/src/panfrost/compiler/bifrost/bi_ra.c b/src/panfrost/compiler/bifrost/bi_ra.c
+index 51c65dc..dddfda1 100644
+--- a/src/panfrost/compiler/bifrost/bi_ra.c
++++ b/src/panfrost/compiler/bifrost/bi_ra.c
+@@ -2109,6 +2109,11 @@ bi_register_allocate(bi_context *ctx)
+          bi_spill_ssa(ctx, spill_to);
+          if (ctx->arch == 12 && spill_count >= 16)
+             bi_pack_tls_literals(ctx);
++         if (ctx->ssa_alloc <= 1024 && ctx->num_blocks <= 64) {
++            bi_compute_liveness_ssa(ctx);
++            min_regs = bi_calc_register_demand(ctx);
++            have_min_regs = true;
++         }
+          spill_count += bi_lower_spill(ctx, spill_count);
+ 
+          /* By default, we use packed TLS addressing on Valhall.
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+index 7b144b0..3ca411d 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+@@ -496,8 +496,9 @@ init_subqueue(struct panvk_gpu_queue *queue, enum panvk_subqueue_id subqueue)
+          /* Our geometry buffer comes 4k after the tiler heap, and we encode the
+           * size in the lower 12 bits so the address can be copied directly
+           * to the tiler descriptors. */
++         const uint32_t geom_buf_size = PAN_ARCH >= 14 ? (128 * 1024) : (64 * 1024);
+          cs_ctx->render.geom_buf =
+-            (cs_ctx->render.tiler_heap + 4096) | ((64 * 1024) >> 12);
++            (cs_ctx->render.tiler_heap + 4096) | (geom_buf_size >> 12);
+ 
+          /* Initialize the ringbuf */
+          cs_ctx->render.desc_ringbuf = (struct panvk_cs_desc_ringbuf){
+@@ -522,10 +523,11 @@ init_subqueue(struct panvk_gpu_queue *queue, enum panvk_subqueue_id subqueue)
+    }
+ 
+    /* We use the geometry buffer for our temporary CS buffer. */
++   const uint32_t geom_buf_size = PAN_ARCH >= 14 ? (128 * 1024) : (64 * 1024);
+    root_cs = (struct cs_buffer){
+       .cpu = panvk_priv_mem_host_addr(queue->tiler_heap.desc) + 4096,
+       .gpu = panvk_priv_mem_dev_addr(queue->tiler_heap.desc) + 4096,
+-      .capacity = 64 * 1024 / sizeof(uint64_t),
++      .capacity = geom_buf_size / sizeof(uint64_t),
+    };
+    conf = (struct cs_builder_conf){
+       .nr_registers = csif_info->cs_reg_count,
+@@ -806,8 +808,9 @@ init_tiler(struct panvk_gpu_queue *queue)
+    /* We allocate the tiler heap descriptor and geometry buffer in one go,
+     * so we can pass it through a single 64-bit register to the VERTEX_TILER
+     * command streams. */
++   const uint32_t geom_buf_size = PAN_ARCH >= 14 ? (128 * 1024) : (64 * 1024);
+    struct panvk_pool_alloc_info alloc_info = {
+-      .size = (64 * 1024) + 4096,
++      .size = geom_buf_size + 4096,
+       .alignment = 4096,
+    };
+ 
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index fc02363..cb1cd4c 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -95,6 +95,9 @@ create_kmod_dev(struct panvk_physical_device *device,
+    /* A NULL drm_device means the kbase path: a stock Arm Android device has no /dev/dri at all,
+     * and its GPU is ARM's proprietary kbase at PANVK_KBASE_PATH. pan_kmod_dev_create identifies
+     * the node itself. */
++   if (drm_device && !(drm_device->available_nodes & (1 << DRM_NODE_RENDER)))
++      return VK_ERROR_INCOMPATIBLE_DRIVER;
++
+    const char *path =
+       drm_device ? drm_device->nodes[DRM_NODE_RENDER] : PANVK_KBASE_PATH;
+    int fd = open(path, O_RDWR | O_CLOEXEC);
+diff --git a/src/panfrost/vulkan/panvk_vX_blend.c b/src/panfrost/vulkan/panvk_vX_blend.c
+index 02df8ef..e04f4af 100644
+--- a/src/panfrost/vulkan/panvk_vX_blend.c
++++ b/src/panfrost/vulkan/panvk_vX_blend.c
+@@ -330,22 +330,28 @@ panvk_per_arch(blend_emit_descs)(struct panvk_cmd_buffer *cmdbuf,
+       rt_loc[i] = loc;
+       loc_rt[loc] = i;
+ 
+-      if (!(cb->color_write_enables & BITFIELD_BIT(i)))
++      if (!(cb->color_write_enables & BITFIELD_BIT(i))) {
++         blend_info->any_dest_read = true;
+          continue;
++      }
+ 
+       if (color_attachment_formats[i] == VK_FORMAT_UNDEFINED)
+          continue;
+ 
+-      if (!cb->attachments[i].write_mask)
++      if (!cb->attachments[i].write_mask) {
++         blend_info->any_dest_read = true;
+          continue;
++      }
+ 
+       rt->format = vk_format_to_pipe_format(color_attachment_formats[i]);
+ 
+       /* Disable blending for LOGICOP_NOOP unless the format is float/srgb */
+       bool is_float = util_format_is_float(rt->format);
+       if (bs.logicop_enable && bs.logicop_func == PIPE_LOGICOP_NOOP &&
+-          !(is_float || util_format_is_srgb(rt->format)))
++          !(is_float || util_format_is_srgb(rt->format))) {
++         blend_info->any_dest_read = true;
+          continue;
++      }
+ 
+       rt->nr_samples = color_attachment_samples[i];
+       rt->equation.blend_enable = cb->attachments[i].blend_enable;

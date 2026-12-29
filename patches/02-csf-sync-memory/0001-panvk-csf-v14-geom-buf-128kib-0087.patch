@@ -1,0 +1,39 @@
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+index 7b144b0..3ca411d 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+@@ -496,8 +496,9 @@ init_subqueue(struct panvk_gpu_queue *queue, enum panvk_subqueue_id subqueue)
+          /* Our geometry buffer comes 4k after the tiler heap, and we encode the
+           * size in the lower 12 bits so the address can be copied directly
+           * to the tiler descriptors. */
++         const uint32_t geom_buf_size = PAN_ARCH >= 14 ? (128 * 1024) : (64 * 1024);
+          cs_ctx->render.geom_buf =
+-            (cs_ctx->render.tiler_heap + 4096) | ((64 * 1024) >> 12);
++            (cs_ctx->render.tiler_heap + 4096) | (geom_buf_size >> 12);
+ 
+          /* Initialize the ringbuf */
+          cs_ctx->render.desc_ringbuf = (struct panvk_cs_desc_ringbuf){
+@@ -522,10 +523,11 @@ init_subqueue(struct panvk_gpu_queue *queue, enum panvk_subqueue_id subqueue)
+    }
+ 
+    /* We use the geometry buffer for our temporary CS buffer. */
++   const uint32_t geom_buf_size = PAN_ARCH >= 14 ? (128 * 1024) : (64 * 1024);
+    root_cs = (struct cs_buffer){
+       .cpu = panvk_priv_mem_host_addr(queue->tiler_heap.desc) + 4096,
+       .gpu = panvk_priv_mem_dev_addr(queue->tiler_heap.desc) + 4096,
+-      .capacity = 64 * 1024 / sizeof(uint64_t),
++      .capacity = geom_buf_size / sizeof(uint64_t),
+    };
+    conf = (struct cs_builder_conf){
+       .nr_registers = csif_info->cs_reg_count,
+@@ -806,8 +808,9 @@ init_tiler(struct panvk_gpu_queue *queue)
+    /* We allocate the tiler heap descriptor and geometry buffer in one go,
+     * so we can pass it through a single 64-bit register to the VERTEX_TILER
+     * command streams. */
++   const uint32_t geom_buf_size = PAN_ARCH >= 14 ? (128 * 1024) : (64 * 1024);
+    struct panvk_pool_alloc_info alloc_info = {
+-      .size = (64 * 1024) + 4096,
++      .size = geom_buf_size + 4096,
+       .alignment = 4096,
+    };
+ 

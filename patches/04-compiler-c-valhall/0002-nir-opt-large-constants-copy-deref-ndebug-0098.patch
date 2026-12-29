@@ -1,0 +1,25 @@
+diff --git a/src/compiler/nir/nir_opt_large_constants.c b/src/compiler/nir/nir_opt_large_constants.c
+index 54fd2f7..39ad7e1 100644
+--- a/src/compiler/nir/nir_opt_large_constants.c
++++ b/src/compiler/nir/nir_opt_large_constants.c
+@@ -566,9 +566,18 @@ opt_large_constants_impl(nir_function_impl *impl,
+             src_deref = nir_src_as_deref(intrin->src[0]);
+             break;
+ 
+-         case nir_intrinsic_copy_deref:
++         case nir_intrinsic_copy_deref: {
+             assert(!"Lowering of copy_deref with large constants is prohibited");
+-            break;
++            for (unsigned s = 0; s < 2; s++) {
++               nir_deref_instr *deref = nir_src_as_deref(intrin->src[s]);
++               if (deref && nir_deref_mode_must_be(deref, nir_var_function_temp)) {
++                  nir_variable *var = nir_deref_instr_get_variable(deref);
++                  if (var != NULL)
++                     var_infos[var->index].is_constant = false;
++               }
++            }
++            continue;
++         }
+ 
+          default:
+             continue;

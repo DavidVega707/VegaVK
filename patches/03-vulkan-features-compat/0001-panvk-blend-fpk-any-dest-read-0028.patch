@@ -1,0 +1,36 @@
+diff --git a/src/panfrost/vulkan/panvk_vX_blend.c b/src/panfrost/vulkan/panvk_vX_blend.c
+index 02df8ef..e04f4af 100644
+--- a/src/panfrost/vulkan/panvk_vX_blend.c
++++ b/src/panfrost/vulkan/panvk_vX_blend.c
+@@ -330,22 +330,28 @@ panvk_per_arch(blend_emit_descs)(struct panvk_cmd_buffer *cmdbuf,
+       rt_loc[i] = loc;
+       loc_rt[loc] = i;
+ 
+-      if (!(cb->color_write_enables & BITFIELD_BIT(i)))
++      if (!(cb->color_write_enables & BITFIELD_BIT(i))) {
++         blend_info->any_dest_read = true;
+          continue;
++      }
+ 
+       if (color_attachment_formats[i] == VK_FORMAT_UNDEFINED)
+          continue;
+ 
+-      if (!cb->attachments[i].write_mask)
++      if (!cb->attachments[i].write_mask) {
++         blend_info->any_dest_read = true;
+          continue;
++      }
+ 
+       rt->format = vk_format_to_pipe_format(color_attachment_formats[i]);
+ 
+       /* Disable blending for LOGICOP_NOOP unless the format is float/srgb */
+       bool is_float = util_format_is_float(rt->format);
+       if (bs.logicop_enable && bs.logicop_func == PIPE_LOGICOP_NOOP &&
+-          !(is_float || util_format_is_srgb(rt->format)))
++          !(is_float || util_format_is_srgb(rt->format))) {
++         blend_info->any_dest_read = true;
+          continue;
++      }
+ 
+       rt->nr_samples = color_attachment_samples[i];
+       rt->equation.blend_enable = cb->attachments[i].blend_enable;
