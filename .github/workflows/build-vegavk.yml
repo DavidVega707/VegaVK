@@ -198,7 +198,8 @@ jobs:
         run: |
           meson subprojects download --sourcedir mesa-src expat libdrm zlib
           if [ "${{ matrix.variant }}" = "kraid" ]; then
-            meson subprojects download --sourcedir mesa-src
+            RS_WRAPS=$(cd mesa-src/subprojects && ls *-rs.wrap | sed 's/\.wrap$//')
+            meson subprojects download --sourcedir mesa-src ${RS_WRAPS}
           fi
 
       - name: Build host compiler tools (mesa_clc, vtn_bindgen2, panfrost_compile)
