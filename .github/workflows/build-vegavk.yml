@@ -281,6 +281,9 @@ jobs:
           if [ "${{ matrix.variant }}" = "kraid" ]; then
             EXTRA_C_ARGS+=(-Dc_args=-DVEGAVK_KRAID_DEFAULT_ON)
           fi
+          if grep -q "'panfrost-kmds'" mesa-src/meson.options; then
+            EXTRA_C_ARGS+=(-Dpanfrost-kmds=kbase -Dopengl=false -Dlibunwind=disabled)
+          fi
           meson setup mesa-src/build-android mesa-src \
             --cross-file "$PWD/android-aarch64.ini" \
             -Dbuildtype=release \

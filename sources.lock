@@ -1,12 +1,13 @@
 # VegaVK pinned build and rebase source lockfile
 # Format: POSIX shell-compatible key=value pairs
 
-VEGAVK_VERSION="v1.4.6"
+VEGAVK_VERSION="v1.5-Mesa27"
 
 # Active Mesa PanVK fork (Android mali_kbase r49 + CSF v10-v14)
+# v1.4.6 C: 56172253ddbaaaa58d1f08e4536bc40fc13c2c12 | v1.4.6 Kraid: a213ce63a634fc669a63afd7e7b8579bd89bbcba
 MESA_FORK_REPO="https://github.com/DavidVega707/mali-panvk.git"
-MESA_FORK_BASE_COMMIT="56172253ddbaaaa58d1f08e4536bc40fc13c2c12"
-MESA_FORK_KRAID_COMMIT="a213ce63a634fc669a63afd7e7b8579bd89bbcba"
+MESA_FORK_BASE_COMMIT="6e67271a20bb1c60c538bbf4d065fc8f0aaf9e1d"
+MESA_FORK_KRAID_COMMIT="6e67271a20bb1c60c538bbf4d065fc8f0aaf9e1d"
 MESA_VERSION="27.0.0-devel"
 
 # Upstream Mesa tracking target for modular rebase (patches/01..06)
