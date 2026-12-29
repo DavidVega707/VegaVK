@@ -196,9 +196,9 @@ jobs:
 
       - name: Download Meson subprojects
         run: |
-          meson subprojects download -C mesa-src expat libdrm zlib
+          meson subprojects download --sourcedir mesa-src expat libdrm zlib
           if [ "${{ matrix.variant }}" = "kraid" ]; then
-            meson subprojects download -C mesa-src
+            meson subprojects download --sourcedir mesa-src
           fi
 
       - name: Build host compiler tools (mesa_clc, vtn_bindgen2, panfrost_compile)
