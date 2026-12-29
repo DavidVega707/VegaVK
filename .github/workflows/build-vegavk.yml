@@ -218,6 +218,11 @@ jobs:
             -Dgbm=disabled \
             -Dtools= \
             -Dvideo-codecs= \
+            -Dallow-fallback-for=libdrm \
+            -Dforce_fallback_for=libdrm,expat,zlib \
+            -Dlibdrm:default_library=static \
+            -Dexpat:default_library=static \
+            -Dzlib:default_library=static \
             -Dpanfrost-rust=false
           ninja -C mesa-src/build-host -j"$(nproc)" \
             src/compiler/clc/mesa_clc \
