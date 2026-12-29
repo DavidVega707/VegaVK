@@ -259,7 +259,7 @@ jobs:
 
           [properties]
           pkg_config_libdir = ['${PWD}/pkgconfig-empty']
-          bindgen_clang_arguments = ['-target', 'aarch64-linux-android${ANDROID_API}', '--sysroot', '${NDK_SYSROOT}', '-isystem', '${NDK_CLANG_INC}']
+          bindgen_clang_arguments = ['-target', 'aarch64-linux-android${ANDROID_API}', '--sysroot', '${NDK_SYSROOT}', '-isystem', '${NDK_CLANG_INC}', '-include', '${NDK_SYSROOT}/usr/include/stdint.h']
 
           [built-in options]
           c_link_args = ['-Wl,-z,max-page-size=16384']
