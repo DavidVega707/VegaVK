@@ -6,8 +6,8 @@ VEGAVK_VERSION="v1.5-Mesa27"
 # Active Mesa PanVK fork (Android mali_kbase r49 + CSF v10-v14)
 # v1.4.6 C: 56172253ddbaaaa58d1f08e4536bc40fc13c2c12 | v1.4.6 Kraid: a213ce63a634fc669a63afd7e7b8579bd89bbcba
 MESA_FORK_REPO="https://github.com/DavidVega707/mali-panvk.git"
-MESA_FORK_BASE_COMMIT="b881987d11a16b45aa3a91f1ecd0653cc7386bd7"
-MESA_FORK_KRAID_COMMIT="b881987d11a16b45aa3a91f1ecd0653cc7386bd7"
+MESA_FORK_BASE_COMMIT="5d89bb35255a8e269d24fb9248b1bac6f7aed9fc"
+MESA_FORK_KRAID_COMMIT="5d89bb35255a8e269d24fb9248b1bac6f7aed9fc"
 MESA_VERSION="27.0.0-devel"
 
 # Upstream Mesa tracking target for modular rebase (patches/01..06)
