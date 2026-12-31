@@ -351,20 +351,24 @@ jobs:
         run: |
           VARIANT="${{ matrix.variant }}"
           export LABEL=$([ "$VARIANT" = "kraid" ] && echo "Kraid" || echo "C")
-          export ZIP_NAME="VegaVK-${VERSION_TAG}-${LABEL}-Universal-CSF.zip"
+          export SHORT_SHA=$(git -C mesa-src rev-parse --short=7 HEAD)
+          export ZIP_NAME="VegaVK-${VERSION_TAG}-${SHORT_SHA}-${LABEL}.zip"
           python3 - <<'PY'
           import json, os, zipfile
           version_tag = os.environ["VERSION_TAG"]
+          short_sha = os.environ["SHORT_SHA"]
           label = os.environ["LABEL"]
           zip_name = os.environ["ZIP_NAME"]
+          vk_ver = "Vulkan 1.4.370" if "Mesa27" in version_tag or version_tag.startswith("v1.5") else "Vulkan 1.4.363"
+          arch_range = "Mali v6-v14" if "Mesa27" in version_tag or version_tag.startswith("v1.5") else "Mali v10-v14"
           meta = {
               "schemaVersion": 1,
-              "name": f"VegaVK {version_tag} ({label}, Universal CSF)",
-              "description": f"VegaVK {version_tag} Universal CSF ({label} build, Mali v10-v14, Vulkan 1.4.363, 16 KiB aligned).",
+              "name": f"VegaVK {version_tag} ({short_sha}, {label})",
+              "description": f"VegaVK {version_tag} ({short_sha}, {label} build, {arch_range}, {vk_ver}, 16 KiB aligned).",
               "author": "DavidVega707",
-              "packageVersion": version_tag,
+              "packageVersion": f"{version_tag}-{short_sha}",
               "vendor": "Mesa",
-              "driverVersion": "Vulkan 1.4.363",
+              "driverVersion": vk_ver,
               "minApi": 31,
               "libraryName": "libvulkan_panfrost.so",
           }
